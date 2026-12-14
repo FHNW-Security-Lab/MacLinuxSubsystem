@@ -1,0 +1,93 @@
+# MacLinuxSubsystem (`mls` / `mlt`)
+
+Native Apple Silicon macOS Linux subsystem powered by Apple's `Virtualization.framework` — running **ARM64** and **x86_64** Linux side-by-side without a visible VM window, with **zero-X11 native Wayland GUI apps**, default `/Applications/Linux arm64 Terminal.app` & `/Applications/Linux x86_64 Terminal.app`, opt-in `/Applications/Linux Apps/*.app` launchers, optional **iTerm2** integration, and strict **macOS Power Saving (Modes 1–3)**.
+
+> **macOS Terminal & iTerm2 remain untouched**: `MacLinuxSubsystem` never overwrites macOS `Terminal.app` or your default iTerm2 profile. It only adds two optional iTerm2 Dynamic Profiles (`Linux (ARM64)` and `Linux (x86_64)`), and also works from any terminal via `mls shell` or with native Linux Wayland terminals (such as `foot`, `alacritty`, or `kitty`).
+
+## Highlights
+
+- **Dual Architecture in One Headless VM**:
+  - Native **ARM64** Linux (full Apple Silicon performance)
+  - Full **x86_64** (`amd64`) Linux environment powered by **Apple Rosetta for Linux** (`VZLinuxRosettaDirectoryShare`, `binfmt_misc` `OCF` flags) with automatic fallback to `qemu-x86_64-static`.
+- **Distro Choice**: Supports **Ubuntu 26.04 LTS (`ubuntu-26.04`)** and **Debian 13 (`debian-13`)**.
+- **Zero-X11 Native Wayland GUI**:
+  - Built-in Swift Rootless Wayland Compositor over Virtio-VSOCK (no XQuartz, no X11, no desktop VM window).
+  - Maps every Linux Wayland `xdg_toplevel` directly to a native Retina macOS `NSWindow` (`scale = 2`), popups to floating `NSPanel`s, plus bidirectional macOS `NSPasteboard` ↔ Wayland clipboard sync.
+  - **Dynamic macOS Keyboard Layout Mirroring**: Introspects your active macOS layout (e.g. `AltGr WEur` / `de (us)` with `Option+a` → `ä`, `Option+o` → `ö`, `Option+u` → `ü`, `Option+s` → `ß`, `Option+e` → `€`) directly into XKB via `UCKeyTranslate`.
+- **Seamless iTerm2 Integration (Optional)**:
+  - Adds two Dynamic Profiles (`Linux arm64 Terminal` and `Linux x86_64 Terminal`) without modifying macOS `Terminal.app` or changing iTerm2's default macOS startup profile.
+  - **Open New Tab in Same Folder (Linux & macOS)**: Configurable toggle in **Settings → General & VM** (and `mls config set same-folder-tab true|false`) enabling same-directory new tabs (`Cmd+T` / `Ctrl+T` / `Cmd+D`) for **both** Linux terminals (tracking each tab's exact Linux `$PWD` via OSC 7) and iTerm2's native macOS `Default` profile.
+- **Opt-In `/Applications/Linux Apps/*.app` Launchers (Default: None)** + Default Terminal Apps:
+  - `/Applications/Linux arm64 Terminal.app` and `/Applications/Linux x86_64 Terminal.app` are enabled by default (toggleable in Settings).
+  - Linux GUI apps are **opt-in** (default: none linked) — toggle individual apps in **Settings → Linux Apps**, the menu bar, or via `mls apps link <app>` / `mls apps unlink <app>`.
+- **macOS Power Saving (Live-Switchable Modes 1–3)**:
+  - **Mode 1 (`balanced`, default)**: Auto-pauses (`vm.pause()`, **0% CPU**, ~30 ms wake) after 60 s AC / 30 s Battery / 15 s Low Power Mode, then suspends to disk / stops after 15 min AC / 5 min Battery to reclaim 100% of RAM.
+  - **Mode 2 (`instant`)**: Auto-pauses to 0% CPU while keeping RAM warm for instant ~30 ms wake.
+  - **Mode 3 (`aggressive`)**: Cleanly shuts down the VM 5 s after the last terminal and GUI window close (0% CPU, 0 MB RAM).
+  - Never holds `IOPMAssertion` sleep blockers; pauses immediately on macOS sleep / lid close; syncs Linux clock & macOS DNS automatically on wake (works behind corporate/university firewalls and VPNs).
+
+## Build & Install
+
+Requirements: Apple Silicon Mac (macOS 14+), Swift Command Line Tools, Go (for cross-compiling the static ARM64 Linux guest daemon).
+
+```bash
+make install
+```
+
+This builds and ad-hoc signs `/Applications/MacLinuxSubsystem.app` with `com.apple.security.virtualization` and symlinks `~/.local/bin/mls` (alias `mlt`). Make sure `~/.local/bin` is on your `PATH`.
+
+## Quick Start
+
+```bash
+# Provision Ubuntu 26.04 LTS (ARM64 + x86_64) — or use --distro debian-13
+mlt init --distro ubuntu-26.04
+
+# Open interactive terminals (or pick "Linux (ARM64)" / "Linux (x86_64)" in iTerm2)
+mlt shell                  # native ARM64 Linux
+mlt shell --arch x86_64    # x86_64 Linux via Rosetta
+
+# Run commands directly
+mlt run --arch arm64 -- uname -m     # aarch64
+mlt run --arch x86_64 -- uname -m    # x86_64
+
+# Install & launch native Wayland GUI apps (zero X11!)
+mlt run -- sudo apt update && mlt run -- sudo apt install -y foot galculator
+mlt run --gui -- galculator
+
+# Open native macOS Settings UI (or click "Settings…" in the menu bar)
+mlt settings
+
+# Opt-in: link only the apps you want into ~/Applications/Linux Apps/ (default: none)
+mlt apps list
+mlt apps link galculator
+mlt apps unlink galculator
+mlt apps unlink-all
+
+# Switch power-saving mode live (1, 2, or 3)
+mlt power mode 1   # Balanced (Pause -> Suspend/Stop)
+mlt power mode 2   # Instant Pause (0% CPU, warm RAM)
+mlt power mode 3   # Aggressive Stop (shutdown after last window closes)
+
+# Manual controls & status
+mlt status
+mlt power pause
+mlt power resume
+mlt power stop
+mlt apps list
+```
+
+## Configuration
+
+Config is stored at `~/Library/Application Support/MacLinuxSubsystem/config.json`:
+
+```bash
+mls config show
+mls config set x86-backend auto         # auto | rosetta | qemu
+mls config set keyboard auto            # auto (mirrors macOS layout) | de-us | us | de
+mls config set same-folder-tab true     # enables same-folder new tab in iTerm2 (Linux & native macOS)
+mls config set ctrl-t-tab true          # Ctrl+T opens new Linux tab in addition to Cmd+T
+mls config set ram 4096
+mls config set cpu 4
+mls config set idle-pause-battery 30
+mls config set idle-stop-battery 300
+```

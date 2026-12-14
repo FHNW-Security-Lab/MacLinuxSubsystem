@@ -1,0 +1,756 @@
+import Foundation
+import Virtualization
+import MLTShared
+
+public enum VMManagerError: Error, LocalizedError {
+    case notProvisioned
+    case notRunning
+    case invalidState(MLTVMState)
+    case vsockUnavailable
+    case timeout(String)
+    case underlying(Error)
+
+    public var errorDescription: String? {
+        switch self {
+        case .notProvisioned: return "Linux VM is not provisioned yet. Run `mlt init` first."
+        case .notRunning: return "Linux VM is not running."
+        case .invalidState(let s): return "Invalid VM state for operation: \(s.rawValue)"
+        case .vsockUnavailable: return "Virtio-VSOCK device unavailable."
+        case .timeout(let msg): return "VM operation timed out: \(msg)"
+        case .underlying(let e): return e.localizedDescription
+        }
+    }
+}
+
+public protocol VMManagerDelegate: AnyObject {
+    func vmManager(_ manager: VMManager, didChangeState state: MLTVMState)
+    func vmManager(_ manager: VMManager, didReceiveDesktopApps apps: [MLTDesktopApp])
+    func vmManager(_ manager: VMManager, didAcceptWaylandConnection connection: VZVirtioSocketConnection)
+}
+
+/// Manages the headless Apple Virtualization.framework Linux VM, Virtio-VSOCK channels,
+/// Rosetta for Linux share, VirtioFS home mount, Memory Ballooning, and pause/suspend/resume lifecycle.
+public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDelegate, @unchecked Sendable {
+    public weak var delegate: VMManagerDelegate?
+
+    private let vmQueue = DispatchQueue(label: "dev.maclinuxterminal.vm-queue")
+    private let stateLock = NSLock()
+
+    private var config: MLTConfig
+    private var vm: VZVirtualMachine?
+    private var consoleLogHandle: FileHandle?
+    private var consolePipe: Pipe?
+    private var waylandListener: VZVirtioSocketListener?
+    private var controlConnection: VZVirtioSocketConnection?
+    private let controlWriteLock = NSLock()
+
+    private var _state: MLTVMState = .stopped
+    private var _rosettaAttached: Bool = false
+    private var _rosettaGuestActive: Bool = false
+    private var _x86BackendActive: String = "none"
+    private var _guestReady: Bool = false
+    private var _lastError: String?
+
+    private var readyWaiters: [(Result<Void, Error>) -> Void] = []
+    private var isBootInProgress: Bool = false
+
+    public var state: MLTVMState {
+        stateLock.withLock { _state }
+    }
+
+    public var rosettaActive: Bool {
+        stateLock.withLock { _rosettaGuestActive || _rosettaAttached }
+    }
+
+    public var x86BackendActive: String {
+        stateLock.withLock { _x86BackendActive }
+    }
+
+    public var guestReady: Bool {
+        stateLock.withLock { _guestReady }
+    }
+
+    public var lastError: String? {
+        stateLock.withLock { _lastError }
+    }
+
+    public init(config: MLTConfig) {
+        self.config = config
+        super.init()
+        if !Provisioner.isProvisioned() {
+            setState(.notProvisioned)
+        } else {
+            setState(.stopped)
+        }
+    }
+
+    public func updateConfig(_ newConfig: MLTConfig) {
+        stateLock.withLock {
+            self.config = newConfig
+        }
+    }
+
+    public func refreshProvisionedState() {
+        let provisioned = Provisioner.isProvisioned()
+        let cur = state
+        if provisioned && cur == .notProvisioned {
+            setState(.stopped)
+        } else if !provisioned && cur == .stopped {
+            setState(.notProvisioned)
+        }
+    }
+
+    private func setState(_ newState: MLTVMState, error: String? = nil) {
+        stateLock.withLock {
+            _state = newState
+            if let error { _lastError = error }
+            if newState == .stopped || newState == .notProvisioned {
+                _guestReady = false
+            }
+        }
+        MLTLogger.shared.log("VM state -> \(newState.rawValue)\(error.map { " (\($0))" } ?? "")")
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.delegate?.vmManager(self, didChangeState: newState)
+        }
+    }
+
+    // MARK: - Build VZVirtualMachineConfiguration
+
+    private func buildConfiguration() throws -> (VZVirtualMachineConfiguration, Bool) {
+        try MLTPaths.ensureDirectories()
+        try? Provisioner.syncRuntimeGuestBinary()
+
+        guard Provisioner.isProvisioned() else {
+            throw VMManagerError.notProvisioned
+        }
+
+        let cfg = stateLock.withLock { self.config }
+        let vmConfig = VZVirtualMachineConfiguration()
+
+        // Persist a stable VZGenericMachineIdentifier so Mode 1 Suspend-to-Disk restore succeeds!
+        let platform = VZGenericPlatformConfiguration()
+        if let idData = try? Data(contentsOf: MLTPaths.vmMachineID),
+           let savedID = VZGenericMachineIdentifier(dataRepresentation: idData) {
+            platform.machineIdentifier = savedID
+        } else {
+            let newID = VZGenericMachineIdentifier()
+            try? newID.dataRepresentation.write(to: MLTPaths.vmMachineID, options: .atomic)
+            platform.machineIdentifier = newID
+        }
+        vmConfig.platform = platform
+
+        vmConfig.cpuCount = max(
+            VZVirtualMachineConfiguration.minimumAllowedCPUCount,
+            min(cfg.cpuCount, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
+        )
+        let ramBytes = UInt64(cfg.memoryMB) * 1024 * 1024
+        vmConfig.memorySize = max(
+            VZVirtualMachineConfiguration.minimumAllowedMemorySize,
+            min(ramBytes, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
+        )
+
+        let bootLoader = VZLinuxBootLoader(kernelURL: MLTPaths.vmKernel)
+        bootLoader.initialRamdiskURL = MLTPaths.vmInitrd
+        // Tickless idle (nohz=on) for macOS battery friendliness
+        bootLoader.commandLine = "console=hvc0 root=/dev/vda rw nohz=on quiet"
+        vmConfig.bootLoader = bootLoader
+
+        // Disk (64 GB APFS sparse ext4)
+        let diskAttachment = try VZDiskImageStorageDeviceAttachment(url: MLTPaths.vmDisk, readOnly: false)
+        vmConfig.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)]
+
+        // NAT networking
+        let netConfig = VZVirtioNetworkDeviceConfiguration()
+        netConfig.attachment = VZNATNetworkDeviceAttachment()
+        vmConfig.networkDevices = [netConfig]
+
+        // VirtioFS shares: macOS Home, Runtime (mlt-guestd), and Rosetta for Linux
+        var shares: [VZDirectorySharingDeviceConfiguration] = []
+
+        let homeFS = VZVirtioFileSystemDeviceConfiguration(tag: "mlt_mac_home")
+        homeFS.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: MLTPaths.homeDirectory, readOnly: false))
+        shares.append(homeFS)
+
+        let runtimeFS = VZVirtioFileSystemDeviceConfiguration(tag: "mlt_runtime")
+        runtimeFS.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: MLTPaths.runtimeDir, readOnly: true))
+        shares.append(runtimeFS)
+
+        var rosettaAttached = false
+        if cfg.x86Backend != .qemu && VZLinuxRosettaDirectoryShare.availability == .installed {
+            do {
+                let rosettaShare = try VZLinuxRosettaDirectoryShare()
+                // Enable ahead-of-time translation caching for snappy x86_64 performance & less CPU work
+                try? rosettaShare.setCachingOptions(.abstractSocket("rosetta"))
+                let rosettaFS = VZVirtioFileSystemDeviceConfiguration(tag: "mlt_rosetta")
+                rosettaFS.share = rosettaShare
+                shares.append(rosettaFS)
+                rosettaAttached = true
+            } catch {
+                MLTLogger.shared.log("Rosetta share unavailable, will use QEMU fallback: \(error)", level: "WARN")
+            }
+        }
+        vmConfig.directorySharingDevices = shares
+
+        // Virtio-VSOCK for zero-overhead Control, PTY, and native Wayland streams
+        vmConfig.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+
+        // Virtio Memory Balloon for dynamic RAM reclamation
+        vmConfig.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
+
+        // Virtio Entropy
+        vmConfig.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+
+        // Console log pipe
+        let pipe = Pipe()
+        self.consolePipe = pipe
+        let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
+        serial.attachment = VZFileHandleSerialPortAttachment(
+            fileHandleForReading: nil,
+            fileHandleForWriting: pipe.fileHandleForWriting
+        )
+        vmConfig.serialPorts = [serial]
+
+        try vmConfig.validate()
+        return (vmConfig, rosettaAttached)
+    }
+
+    private func attachConsoleLogger() {
+        guard let pipe = self.consolePipe else { return }
+        if !FileManager.default.fileExists(atPath: MLTPaths.consoleLogFile.path) {
+            FileManager.default.createFile(atPath: MLTPaths.consoleLogFile.path, contents: nil)
+        }
+        let fh = try? FileHandle(forWritingTo: MLTPaths.consoleLogFile)
+        fh?.seekToEndOfFile()
+        self.consoleLogHandle = fh
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty { return }
+            self?.consoleLogHandle?.write(data)
+        }
+    }
+
+    private func setupWaylandVSOCKListener(on vm: VZVirtualMachine) {
+        guard let socketDevice = vm.socketDevices.first as? VZVirtioSocketDevice else { return }
+        let listener = VZVirtioSocketListener()
+        listener.delegate = self
+        self.waylandListener = listener
+        socketDevice.setSocketListener(listener, forPort: MLTVSOCKPort.wayland)
+    }
+
+    // MARK: - Lifecycle: Start / Wake / Pause / Suspend / Stop
+
+    /// Ensures the VM is running and guest daemon is reachable over VSOCK.
+    /// Safe to call concurrently from multiple terminals/apps; wakes a paused VM in <100ms.
+    public func ensureRunning(timeoutSeconds: TimeInterval = 45, completion: @escaping (Result<Void, Error>) -> Void) {
+        vmQueue.async { [weak self] in
+            guard let self else { return }
+
+            let cur = self.state
+            if cur == .notProvisioned {
+                if Provisioner.isProvisioned() {
+                    self.setState(.stopped)
+                } else {
+                    completion(.failure(VMManagerError.notProvisioned))
+                    return
+                }
+            }
+
+            // Already running and guest daemon ready!
+            if self.state == .running && self.guestReady {
+                self.setBalloonTargetMemoryMB(self.config.memoryMB)
+                completion(.success(()))
+                return
+            }
+
+            // Paused -> fast resume (<100ms)
+            if self.state == .paused, let vm = self.vm, vm.canResume {
+                self.setState(.starting)
+                vm.resume { [weak self] result in
+                    guard let self else { return }
+                    switch result {
+                    case .success:
+                        self.setState(.running)
+                        self.setBalloonTargetMemoryMB(self.config.memoryMB)
+                        self.syncGuestClock()
+                        self.syncGuestDNS()
+                        self.finishReadyWaiters(.success(()))
+                        completion(.success(()))
+                    case .failure(let err):
+                        self.setState(.error, error: err.localizedDescription)
+                        completion(.failure(VMManagerError.underlying(err)))
+                    }
+                }
+                return
+            }
+
+            // Boot already in flight -> coalesce waiter
+            if self.isBootInProgress || self.state == .starting {
+                self.readyWaiters.append(completion)
+                return
+            }
+
+            // Cold start (or restore from saved state)
+            self.isBootInProgress = true
+            self.readyWaiters.append(completion)
+            self.setState(.starting)
+
+            do {
+                let (vmConfig, rosettaAttached) = try self.buildConfiguration()
+                self.stateLock.withLock {
+                    self._rosettaAttached = rosettaAttached
+                    self._guestReady = false
+                }
+                let newVM = VZVirtualMachine(configuration: vmConfig, queue: self.vmQueue)
+                newVM.delegate = self
+                self.vm = newVM
+                self.attachConsoleLogger()
+                self.setupWaylandVSOCKListener(on: newVM)
+
+                let savedStateURL = MLTPaths.vmSavedState
+                let hasSavedState = FileManager.default.fileExists(atPath: savedStateURL.path)
+
+                let startNormal = { [weak self] in
+                    guard let self, let vm = self.vm else { return }
+                    vm.start { result in
+                        switch result {
+                        case .success:
+                            self.setState(.running)
+                            self.waitForGuestControlReady(timeoutSeconds: timeoutSeconds)
+                        case .failure(let err):
+                            self.isBootInProgress = false
+                            self.setState(.error, error: err.localizedDescription)
+                            self.finishReadyWaiters(.failure(VMManagerError.underlying(err)))
+                        }
+                    }
+                }
+
+                if hasSavedState {
+                    MLTLogger.shared.log("Attempting fast restore from saved VM state...")
+                    newVM.restoreMachineStateFrom(url: savedStateURL) { [weak self] restoreErr in
+                        guard let self else { return }
+                        try? FileManager.default.removeItem(at: savedStateURL)
+                        if let restoreErr {
+                            MLTLogger.shared.log("Restore failed (\(restoreErr.localizedDescription)), falling back to clean boot", level: "WARN")
+                            startNormal()
+                            return
+                        }
+                        newVM.resume { resumeResult in
+                            switch resumeResult {
+                            case .success:
+                                self.setState(.running)
+                                self.waitForGuestControlReady(timeoutSeconds: 15)
+                            case .failure(let err):
+                                MLTLogger.shared.log("Resume after restore failed (\(err)), falling back to clean boot", level: "WARN")
+                                startNormal()
+                            }
+                        }
+                    }
+                } else {
+                    startNormal()
+                }
+            } catch {
+                self.isBootInProgress = false
+                self.setState(.error, error: error.localizedDescription)
+                self.finishReadyWaiters(.failure(error))
+            }
+        }
+    }
+
+    private func finishReadyWaiters(_ result: Result<Void, Error>) {
+        let waiters = readyWaiters
+        readyWaiters.removeAll()
+        isBootInProgress = false
+        for w in waiters {
+            w(result)
+        }
+    }
+
+    /// Synchronous convenience wrapper for IPC handlers on background queues.
+    public func ensureRunningSync(timeoutSeconds: TimeInterval = 45) throws {
+        let sem = DispatchSemaphore(value: 0)
+        var out: Result<Void, Error> = .failure(VMManagerError.timeout("ensureRunningSync"))
+        ensureRunning(timeoutSeconds: timeoutSeconds) { res in
+            out = res
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + timeoutSeconds + 5) == .timedOut {
+            throw VMManagerError.timeout("VM boot exceeded \(Int(timeoutSeconds))s")
+        }
+        try out.get()
+    }
+
+    /// Freezes VM execution immediately -> 0.0% CPU usage on macOS!
+    public func pauseVM(reason: String, completion: ((Result<Void, Error>) -> Void)? = nil) {
+        vmQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.state == .running, let vm = self.vm, vm.canPause else {
+                completion?(.success(()))
+                return
+            }
+            MLTLogger.shared.log("Pausing VM (\(reason)) -> 0% CPU")
+            self.setState(.pausing)
+            // Hint guest balloon to give back unused memory before pausing
+            self.setBalloonTargetMemoryMB(self.config.minBalloonMemoryMB)
+            vm.pause { result in
+                switch result {
+                case .success:
+                    self.setState(.paused)
+                    completion?(.success(()))
+                case .failure(let err):
+                    MLTLogger.shared.log("Pause failed: \(err)", level: "WARN")
+                    self.setState(.running)
+                    completion?(.failure(err))
+                }
+            }
+        }
+    }
+
+    /// Saves paused VM state to disk (if enabled) and stops VM to release 100% of RAM back to macOS.
+    public func suspendOrStopToReclaimRAM(reason: String, completion: ((Result<Void, Error>) -> Void)? = nil) {
+        vmQueue.async { [weak self] in
+            guard let self else { return }
+            let useSaveState = self.stateLock.withLock { self.config.suspendToDiskOnStop }
+            guard let vm = self.vm else {
+                self.setState(.stopped)
+                completion?(.success(()))
+                return
+            }
+
+            if !useSaveState {
+                self.gracefulStopInternal(reason: reason, completion: completion)
+                return
+            }
+
+            let saveAndStop = { [weak self] in
+                guard let self, let vm = self.vm else { return }
+                self.setState(.suspending)
+                let saveURL = MLTPaths.vmSavedState
+                try? FileManager.default.removeItem(at: saveURL)
+                MLTLogger.shared.log("Saving VM state to disk (\(reason)) to release RAM...")
+                vm.saveMachineStateTo(url: saveURL) { err in
+                    if let err {
+                        MLTLogger.shared.log("saveMachineState failed (\(err.localizedDescription)), doing clean shutdown instead", level: "WARN")
+                        try? FileManager.default.removeItem(at: saveURL)
+                        vm.resume { _ in
+                            self.gracefulStopInternal(reason: reason, completion: completion)
+                        }
+                        return
+                    }
+                    self.teardownControlConnection()
+                    vm.stop { _ in
+                        self.cleanupStoppedVM()
+                        self.setState(.stopped)
+                        MLTLogger.shared.log("VM suspended to disk and stopped (0% CPU, 0 MB RAM).")
+                        completion?(.success(()))
+                    }
+                }
+            }
+
+            if self.state == .paused {
+                saveAndStop()
+            } else if self.state == .running && vm.canPause {
+                self.setState(.pausing)
+                vm.pause { result in
+                    switch result {
+                    case .success:
+                        self.setState(.paused)
+                        saveAndStop()
+                    case .failure:
+                        self.gracefulStopInternal(reason: reason, completion: completion)
+                    }
+                }
+            } else {
+                completion?(.success(()))
+            }
+        }
+    }
+
+    public func gracefulStop(reason: String, completion: ((Result<Void, Error>) -> Void)? = nil) {
+        vmQueue.async { [weak self] in
+            self?.gracefulStopInternal(reason: reason, completion: completion)
+        }
+    }
+
+    private func gracefulStopInternal(reason: String, completion: ((Result<Void, Error>) -> Void)? = nil) {
+        try? FileManager.default.removeItem(at: MLTPaths.vmSavedState)
+        guard let vm = self.vm else {
+            self.setState(.stopped)
+            completion?(.success(()))
+            return
+        }
+        let cur = self.state
+        if cur == .stopped || cur == .notProvisioned {
+            completion?(.success(()))
+            return
+        }
+
+        MLTLogger.shared.log("Shutting down VM cleanly (\(reason))...")
+        self.setState(.stopping)
+
+        let doStop = { [weak self] in
+            guard let self, let vm = self.vm else { return }
+            // Ask guest daemon to sync & poweroff, plus send ACPI power button via requestStop
+            self.sendControlMessage(MLTGuestControlMsg(type: "shutdown"))
+            try? vm.requestStop()
+
+            // Wait up to 6 seconds for clean exit, then force stop
+            self.vmQueue.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+                guard let self, let activeVM = self.vm, activeVM === vm, self.state == .stopping else { return }
+                MLTLogger.shared.log("Guest did not stop within 6s, forcing stop", level: "WARN")
+                activeVM.stop { _ in
+                    self.cleanupStoppedVM()
+                    self.setState(.stopped)
+                    completion?(.success(()))
+                }
+            }
+        }
+
+        if cur == .paused && vm.canResume {
+            vm.resume { _ in
+                doStop()
+            }
+        } else {
+            doStop()
+        }
+    }
+
+    private func cleanupStoppedVM() {
+        teardownControlConnection()
+        consolePipe?.fileHandleForReading.readabilityHandler = nil
+        try? consoleLogHandle?.close()
+        consoleLogHandle = nil
+        consolePipe = nil
+        waylandListener = nil
+        vm = nil
+    }
+
+    public func setBalloonTargetMemoryMB(_ mb: Int) {
+        vmQueue.async { [weak self] in
+            guard let self, let vm = self.vm else { return }
+            guard let balloon = vm.memoryBalloonDevices.first as? VZVirtioTraditionalMemoryBalloonDevice else { return }
+            let clamped = max(256, min(mb, self.config.memoryMB))
+            balloon.targetVirtualMachineMemorySize = UInt64(clamped) * 1024 * 1024
+        }
+    }
+
+    // MARK: - Control VSOCK Channel (Port 5000)
+
+    private func waitForGuestControlReady(timeoutSeconds: TimeInterval) {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        attemptControlConnect(deadline: deadline)
+    }
+
+    private func attemptControlConnect(deadline: Date) {
+        guard let vm = self.vm, self.state == .running else {
+            finishReadyWaiters(.failure(VMManagerError.notRunning))
+            return
+        }
+        guard let sockDev = vm.socketDevices.first as? VZVirtioSocketDevice else {
+            finishReadyWaiters(.failure(VMManagerError.vsockUnavailable))
+            return
+        }
+
+        sockDev.connect(toPort: MLTVSOCKPort.control) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let conn):
+                MLTLogger.shared.log("Connected to guest control VSOCK (port \(MLTVSOCKPort.control))")
+                self.controlConnection = conn
+                self.stateLock.withLock { self._guestReady = true }
+                self.startControlReadLoop(connection: conn)
+                self.syncGuestClock()
+                self.syncGuestDNS()
+                self.sendControlMessage(MLTGuestControlMsg(type: "hello"))
+                self.sendControlMessage(MLTGuestControlMsg(type: "sync_apps"))
+                self.finishReadyWaiters(.success(()))
+            case .failure:
+                if Date() < deadline && self.state == .running {
+                    self.vmQueue.asyncAfter(deadline: .now() + 0.25) {
+                        self.attemptControlConnect(deadline: deadline)
+                    }
+                } else {
+                    MLTLogger.shared.log("Timed out waiting for mlt-guestd on VSOCK port \(MLTVSOCKPort.control)", level: "ERROR")
+                    let failedVM = self.vm
+                    self.cleanupStoppedVM()
+                    let finishFailure = {
+                        self.setState(.stopped, error: "Guest daemon timed out on VSOCK port 5000")
+                        self.finishReadyWaiters(.failure(VMManagerError.timeout("Guest daemon did not respond on VSOCK port 5000")))
+                    }
+                    if let failedVM {
+                        failedVM.stop { _ in finishFailure() }
+                    } else {
+                        finishFailure()
+                    }
+                }
+            }
+        }
+    }
+
+    private func teardownControlConnection() {
+        controlWriteLock.withLock {
+            controlConnection?.close()
+            controlConnection = nil
+        }
+        stateLock.withLock { _guestReady = false }
+    }
+
+    private func startControlReadLoop(connection: VZVirtioSocketConnection) {
+        let fd = connection.fileDescriptor
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            // Keep `connection` retained for the duration of the loop!
+            withExtendedLifetime(connection) {
+                while true {
+                    do {
+                        let msg = try MLTFraming.readJSON(fd: fd, as: MLTGuestControlMsg.self)
+                        self?.handleGuestControlMessage(msg)
+                    } catch {
+                        MLTLogger.shared.log("Guest control stream closed: \(error.localizedDescription)")
+                        self?.stateLock.withLock { self?._guestReady = false }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleGuestControlMessage(_ msg: MLTGuestControlMsg) {
+        switch msg.type {
+        case "hello_ack":
+            stateLock.withLock {
+                if let r = msg.rosettaActive { _rosettaGuestActive = r }
+                if let b = msg.x86Backend { _x86BackendActive = b }
+            }
+            MLTLogger.shared.log("Guest ready: x86_backend=\(msg.x86Backend ?? "?"), rosetta=\(msg.rosettaActive ?? false)")
+        case "apps_list":
+            if let apps = msg.apps {
+                MLTLogger.shared.log("Received \(apps.count) Linux desktop apps from guest")
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.delegate?.vmManager(self, didReceiveDesktopApps: apps)
+                }
+            }
+        case "log":
+            if let text = msg.message {
+                MLTLogger.shared.log("[guest] \(text)")
+            }
+        default:
+            break
+        }
+    }
+
+    public func sendControlMessage(_ msg: MLTGuestControlMsg) {
+        controlWriteLock.withLock {
+            guard let conn = controlConnection else { return }
+            try? MLTFraming.writeJSON(fd: conn.fileDescriptor, value: msg)
+        }
+    }
+
+    public func syncGuestClock() {
+        var ts = timespec()
+        clock_gettime(CLOCK_REALTIME, &ts)
+        sendControlMessage(MLTGuestControlMsg(
+            type: "set_clock",
+            unixTimeSec: Int64(ts.tv_sec),
+            unixTimeNsec: Int64(ts.tv_nsec)
+        ))
+    }
+
+    /// Mirrors macOS active DNS nameservers into Linux (ARM64 + x86_64) so corporate/university firewalls and VPNs work seamlessly.
+    public func syncGuestDNS() {
+        var servers: [String] = []
+        if let content = try? String(contentsOfFile: "/etc/resolv.conf", encoding: .utf8) {
+            for line in content.split(separator: "\n") {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("nameserver ") {
+                    let ip = trimmed.dropFirst("nameserver ".count).trimmingCharacters(in: .whitespaces)
+                    if !ip.isEmpty && !ip.hasPrefix("127.") && !ip.contains("%") && !servers.contains(ip) {
+                        servers.append(ip)
+                    }
+                }
+            }
+        }
+        for fallback in ["192.168.64.1", "1.1.1.1"] where !servers.contains(fallback) {
+            servers.append(fallback)
+        }
+        sendControlMessage(MLTGuestControlMsg(type: "set_dns", dnsServers: Array(servers.prefix(3))))
+    }
+
+    public func requestAppsSync() {
+        sendControlMessage(MLTGuestControlMsg(type: "sync_apps"))
+    }
+
+    public func launchDesktopApp(arch: MLTArch, desktopID: String) throws {
+        try ensureRunningSync()
+        sendControlMessage(MLTGuestControlMsg(type: "launch_app", arch: arch, desktopID: desktopID))
+    }
+
+    public func launchCommandDetached(arch: MLTArch, command: [String], cwd: String?) throws {
+        try ensureRunningSync()
+        sendControlMessage(MLTGuestControlMsg(type: "launch_cmd", arch: arch, command: command, cwd: cwd))
+    }
+
+    // MARK: - VSOCK Dial (Port 5001 PTY)
+
+    /// Connects to a guest VSOCK port (ensuring VM is running/resumed first).
+    /// Caller MUST retain the returned `VZVirtioSocketConnection` while using `.fileDescriptor`!
+    public func connectVSOCKSync(port: UInt32) throws -> VZVirtioSocketConnection {
+        try ensureRunningSync()
+        let sem = DispatchSemaphore(value: 0)
+        var out: Result<VZVirtioSocketConnection, Error> = .failure(VMManagerError.vsockUnavailable)
+
+        vmQueue.async { [weak self] in
+            guard let self, let vm = self.vm,
+                  let sockDev = vm.socketDevices.first as? VZVirtioSocketDevice else {
+                out = .failure(VMManagerError.vsockUnavailable)
+                sem.signal()
+                return
+            }
+            sockDev.connect(toPort: port) { result in
+                switch result {
+                case .success(let conn): out = .success(conn)
+                case .failure(let err): out = .failure(VMManagerError.underlying(err))
+                }
+                sem.signal()
+            }
+        }
+
+        if sem.wait(timeout: .now() + 15) == .timedOut {
+            throw VMManagerError.timeout("VSOCK connect to port \(port)")
+        }
+        return try out.get()
+    }
+
+    // MARK: - VZVirtualMachineDelegate
+
+    public func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        MLTLogger.shared.log("Guest stopped cleanly")
+        cleanupStoppedVM()
+        setState(.stopped)
+        if isBootInProgress {
+            finishReadyWaiters(.failure(VMManagerError.notRunning))
+        }
+    }
+
+    public func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+        MLTLogger.shared.log("VM stopped with error: \(error.localizedDescription)", level: "ERROR")
+        cleanupStoppedVM()
+        setState(.error, error: error.localizedDescription)
+        if isBootInProgress {
+            finishReadyWaiters(.failure(error))
+        }
+    }
+
+    // MARK: - VZVirtioSocketListenerDelegate (Wayland Port 5002)
+
+    public func listener(
+        _ listener: VZVirtioSocketListener,
+        shouldAcceptNewConnection connection: VZVirtioSocketConnection,
+        from socketDevice: VZVirtioSocketDevice
+    ) -> Bool {
+        guard connection.destinationPort == MLTVSOCKPort.wayland else { return false }
+        MLTLogger.shared.log("Accepted Wayland client VSOCK connection (src port \(connection.sourcePort))")
+        delegate?.vmManager(self, didAcceptWaylandConnection: connection)
+        return true
+    }
+}

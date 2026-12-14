@@ -1,0 +1,507 @@
+import Foundation
+import AppKit
+import Virtualization
+import MLTShared
+
+public final class HostAppDelegate: NSObject, NSApplicationDelegate,
+    VMManagerDelegate, PowerManagerDelegate, WaylandCompositorDelegate,
+    HostIPCDelegate, StatusBarActionsDelegate, SettingsWindowDelegate
+{
+    private var config: MLTConfig
+    private let configLock = NSLock()
+
+    private let vmManager: VMManager
+    private let powerManager: PowerManager
+    private let waylandCompositor: WaylandCompositor
+    private let appBundleSync: AppBundleSync
+    private let ipcServer: HostIPCServer
+    private var statusBar: StatusBarController?
+    private var settingsWindow: SettingsWindowController?
+    private var isSettingsWindowOpen = false
+
+    public override init() {
+        try? MLTPaths.ensureDirectories()
+        let loaded = MLTConfig.load()
+        self.config = loaded
+        self.vmManager = VMManager(config: loaded)
+        self.powerManager = PowerManager(vmManager: vmManager, config: loaded)
+        self.waylandCompositor = WaylandCompositor(config: loaded)
+        self.appBundleSync = AppBundleSync(initialLinkedKeys: Set(loaded.linkedApps))
+        self.ipcServer = HostIPCServer(vmManager: vmManager, powerManager: powerManager)
+        super.init()
+
+        self.vmManager.delegate = self
+        self.powerManager.delegate = self
+        self.waylandCompositor.delegate = self
+        self.ipcServer.delegate = self
+    }
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+
+        statusBar = StatusBarController()
+        statusBar?.delegate = self
+        statusBar?.refresh(snapshot: currentStatusSnapshot())
+
+        // Enforce default terminal launchers (/Applications/Linux arm64|x86_64 Terminal.app)
+        // and explicit opt-in linkedApps policy (/Applications/Linux Apps/) on launch
+        let cfg = currentConfig()
+        appBundleSync.syncTerminalLauncherApps(arm64Enabled: cfg.linkArm64TerminalApp, x86Enabled: cfg.linkX86TerminalApp)
+        appBundleSync.applyLinkedKeys(Set(cfg.linkedApps))
+
+        do {
+            try ipcServer.start()
+            MLTLogger.shared.log("MacLinuxSubsystem Host Daemon started (PID \(getpid()), distro=\(config.distro.rawValue), powerMode=\(config.powerMode.rawValue))")
+            if !CommandLine.arguments.contains("--background") {
+                openSettingsWindow()
+            }
+        } catch {
+            MLTLogger.shared.log("Failed to start IPC server: \(error)", level: "ERROR")
+            NSApp.terminate(nil)
+        }
+    }
+
+    public func applicationDidBecomeActive(_ notification: Notification) {
+        raiseVisibleAppWindows()
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        let raised = raiseVisibleAppWindows()
+        if !raised {
+            openSettingsWindow()
+        }
+        return true
+    }
+
+    @discardableResult
+    private func raiseVisibleAppWindows() -> Bool {
+        // ONLY consider real user windows (Settings window + Wayland GUI toplevels),
+        // NEVER AppKit's internal NSStatusBarWindow (which is always visible in NSApp.windows)!
+        let realWindows = NSApp.windows.filter { win in
+            if win is NSPanel { return false }
+            if let sw = settingsWindow?.window, win === sw { return true }
+            if win.contentView is WaylandSurfaceView { return true }
+            return false
+        }
+
+        var found = false
+        var frontmost: NSWindow?
+        for win in realWindows {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            if win.isVisible {
+                win.orderFrontRegardless()
+                if frontmost == nil { frontmost = win }
+                found = true
+            }
+        }
+        if let front = frontmost {
+            NSApp.activate(ignoringOtherApps: true)
+            front.makeKeyAndOrderFront(nil)
+        }
+        return found
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        ipcServer.stop()
+        if vmManager.state == .running || vmManager.state == .paused {
+            let sem = DispatchSemaphore(value: 0)
+            vmManager.gracefulStop(reason: "MacLinuxTerminal quitting") { _ in sem.signal() }
+            _ = sem.wait(timeout: .now() + 7)
+        }
+    }
+
+    // MARK: - VMManagerDelegate
+
+    public func vmManager(_ manager: VMManager, didChangeState state: MLTVMState) {
+        powerManager.onVMStateChanged(state)
+        statusBar?.refresh(snapshot: currentStatusSnapshot())
+        settingsWindow?.refresh()
+    }
+
+    public func vmManager(_ manager: VMManager, didReceiveDesktopApps apps: [MLTDesktopApp]) {
+        let allowed = Set(currentConfig().linkedApps)
+        appBundleSync.sync(apps: apps, linkedKeys: allowed)
+        statusBar?.refresh(snapshot: currentStatusSnapshot())
+        settingsWindow?.refresh()
+    }
+
+    public func vmManager(_ manager: VMManager, didAcceptWaylandConnection connection: VZVirtioSocketConnection) {
+        waylandCompositor.acceptVSOCKConnection(connection)
+    }
+
+    // MARK: - PowerManagerDelegate
+
+    public func powerManagerDidUpdate(_ manager: PowerManager) {
+        statusBar?.refresh(snapshot: currentStatusSnapshot())
+        settingsWindow?.refresh()
+    }
+
+    // MARK: - WaylandCompositorDelegate
+
+    public func compositorDidChangeWindowCount(_ compositor: WaylandCompositor, count: Int) {
+        let cur = powerManager.activeGUIWindows
+        if count > cur {
+            for _ in 0..<(count - cur) { powerManager.guiWindowOpened() }
+        } else if count < cur {
+            for _ in 0..<(cur - count) { powerManager.guiWindowClosed() }
+        }
+        updateActivationPolicy()
+        statusBar?.refresh(snapshot: currentStatusSnapshot())
+        settingsWindow?.refresh()
+    }
+
+    private func updateActivationPolicy() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let needsRegular = self.isSettingsWindowOpen || self.powerManager.activeGUIWindows > 0
+            let target: NSApplication.ActivationPolicy = needsRegular ? .regular : .accessory
+            if NSApp.activationPolicy() != target {
+                NSApp.setActivationPolicy(target)
+            }
+        }
+    }
+
+    // MARK: - HostIPCDelegate & StatusBarActionsDelegate
+
+    public func currentStatusSnapshot() -> MLTStatusSnapshot {
+        let cfg = currentConfig()
+        return MLTStatusSnapshot(
+            vmState: vmManager.state,
+            distro: cfg.distro,
+            powerMode: powerManager.powerMode,
+            onBattery: powerManager.onBattery,
+            lowPowerMode: powerManager.lowPowerMode,
+            activePTYSessions: powerManager.activePTYSessions,
+            activeGUIWindows: powerManager.activeGUIWindows,
+            keepAwakeCount: powerManager.keepAwakeCount,
+            rosettaActive: vmManager.rosettaActive,
+            x86BackendActive: vmManager.x86BackendActive,
+            guestReady: vmManager.guestReady,
+            idleSeconds: powerManager.currentIdleSeconds,
+            idlePauseTimeoutSeconds: powerManager.effectivePauseTimeoutSeconds,
+            idleStopTimeoutSeconds: powerManager.effectiveStopTimeoutSeconds,
+            syncedAppsCount: appBundleSync.currentApps().count,
+            linkedAppsCount: cfg.linkedApps.count,
+            hostPID: getpid(),
+            lastError: vmManager.lastError
+        )
+    }
+
+    public func currentConfig() -> MLTConfig {
+        configLock.withLock { config }
+    }
+
+    public func setPowerMode(_ mode: MLTPowerMode) throws {
+        configLock.withLock { config.powerMode = mode }
+        try powerManager.setPowerMode(mode)
+        statusBar?.refresh(snapshot: currentStatusSnapshot())
+    }
+
+    public func updateConfigKey(_ key: String, value: String) throws -> MLTConfig {
+        var cfg = currentConfig()
+        switch key.lowercased() {
+        case "distro":
+            guard let d = MLTDistro(rawValue: value) else {
+                throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected ubuntu-26.04 or debian-13"])
+            }
+            cfg.distro = d
+        case "power-mode", "powermode":
+            guard let m = MLTPowerMode.parse(value) else {
+                throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected 1, 2, or 3"])
+            }
+            cfg.powerMode = m
+        case "x86-backend", "x86backend":
+            guard let b = MLTX86Backend(rawValue: value) else {
+                throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected auto, rosetta, or qemu"])
+            }
+            cfg.x86Backend = b
+        case "keyboard", "keyboard-layout":
+            guard let k = MLTKeyboardLayout(rawValue: value) else {
+                throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected auto, de-us, us, or de"])
+            }
+            cfg.keyboardLayout = k
+        case "cpu", "cpus":
+            guard let n = Int(value), n >= 1, n <= 16 else {
+                throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected 1..16"])
+            }
+            cfg.cpuCount = n
+        case "ram", "memory-mb":
+            guard let mb = Int(value), mb >= 512, mb <= 32768 else {
+                throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected 512..32768"])
+            }
+            cfg.memoryMB = mb
+        case "idle-pause-ac":
+            guard let s = Int(value), s >= 5 else { throw NSError(domain: "mlt", code: 2, userInfo: nil) }
+            cfg.idlePauseSecondsAC = s
+        case "idle-pause-battery":
+            guard let s = Int(value), s >= 5 else { throw NSError(domain: "mlt", code: 2, userInfo: nil) }
+            cfg.idlePauseSecondsBattery = s
+        case "idle-stop-ac":
+            guard let s = Int(value), s >= 30 else { throw NSError(domain: "mlt", code: 2, userInfo: nil) }
+            cfg.idleStopSecondsAC = s
+        case "idle-stop-battery":
+            guard let s = Int(value), s >= 15 else { throw NSError(domain: "mlt", code: 2, userInfo: nil) }
+            cfg.idleStopSecondsBattery = s
+        case "same-folder-tab", "iterm-same-folder":
+            let enabled = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
+            cfg.itermOpenTabInSameFolder = enabled
+            ITermIntegration.applySameFolderTabSetting(enabled)
+        case "ctrl-t-tab", "ctrlt":
+            cfg.ctrlTOpensNewTab = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
+        default:
+            throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Unknown config key: \(key)"])
+        }
+
+        try cfg.save()
+        configLock.withLock { self.config = cfg }
+        vmManager.updateConfig(cfg)
+        powerManager.updateConfig(cfg)
+        waylandCompositor.updateConfig(cfg)
+        statusBar?.refresh(snapshot: currentStatusSnapshot())
+        return cfg
+    }
+
+    public func syncedDesktopApps() -> [MLTDesktopApp] {
+        appBundleSync.currentApps()
+    }
+
+    public func linkedAppKeys() -> [String] {
+        currentConfig().linkedApps
+    }
+
+    public func setAppLinked(query: String, arch: MLTArch?, linked: Bool) throws -> String {
+        let apps = appBundleSync.currentApps()
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        // Match by exact key ("arm64:foo.desktop"), desktop id ("foo.desktop" / "foo"), or friendly name ("Galculator")
+        let matching = apps.filter { app in
+            if let arch, app.arch != arch { return false }
+            let key = MLTConfig.appLinkKey(arch: app.arch, id: app.id).lowercased()
+            let idNoExt = app.id.lowercased().replacingOccurrences(of: ".desktop", with: "")
+            return key == q || app.id.lowercased() == q || idNoExt == q || app.name.lowercased() == q
+        }
+
+        let targetKey: String
+        let label: String
+        if let found = matching.first {
+            targetKey = MLTConfig.appLinkKey(arch: found.arch, id: found.id)
+            label = "\(found.name) (\(found.arch.rawValue), \(found.id))"
+        } else if !linked {
+            // Allow unlinking even if VM is stopped / app wasn't scanned yet
+            let existing = currentConfig().linkedApps
+            if let hit = existing.first(where: { k in
+                let kl = k.lowercased()
+                return kl == q || kl.hasSuffix(":\(q)") || kl.hasSuffix(":\(q).desktop")
+            }) {
+                targetKey = hit
+                label = hit
+            } else {
+                throw NSError(domain: "mlt", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "Linked app '\(query)' not found."
+                ])
+            }
+        } else {
+            // Allow adding an explicit desktop ID even before scan if it ends in .desktop, otherwise tell user what's available
+            if q.hasSuffix(".desktop") {
+                let a = arch ?? .arm64
+                targetKey = MLTConfig.appLinkKey(arch: a, id: query)
+                label = targetKey
+            } else {
+                let avail = apps.map { "\($0.name) (\($0.id))" }.joined(separator: ", ")
+                throw NSError(domain: "mlt", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "Linux app '\(query)' not found. Discovered apps: \(avail.isEmpty ? "none (run `mlt apps sync`)" : avail)"
+                ])
+            }
+        }
+
+        var cfg = currentConfig()
+        var set = Set(cfg.linkedApps)
+        if linked {
+            set.insert(targetKey)
+        } else {
+            set.remove(targetKey)
+        }
+        cfg.linkedApps = Array(set).sorted()
+        try cfg.save()
+        configLock.withLock { self.config = cfg }
+        appBundleSync.applyLinkedKeys(set)
+        statusBar?.refresh(snapshot: currentStatusSnapshot())
+
+        return linked
+            ? "Linked \(label) into ~/Applications/Linux Apps/"
+            : "Unlinked \(label) from ~/Applications/Linux Apps/"
+    }
+
+    public func unlinkAllApps() throws -> String {
+        var cfg = currentConfig()
+        cfg.linkedApps = []
+        try cfg.save()
+        configLock.withLock { self.config = cfg }
+        appBundleSync.applyLinkedKeys([])
+        statusBar?.refresh(snapshot: currentStatusSnapshot())
+        return "Unlinked all Linux apps from ~/Applications/Linux Apps/"
+    }
+
+    public func syncDesktopAppsNow() {
+        vmManager.requestAppsSync()
+    }
+
+    public func openSettingsWindow() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.settingsWindow == nil {
+                let ctrl = SettingsWindowController(
+                    config: self.currentConfig(),
+                    status: self.currentStatusSnapshot(),
+                    apps: self.syncedDesktopApps()
+                )
+                ctrl.delegate = self
+                self.settingsWindow = ctrl
+            }
+            if self.vmManager.state == .running && self.syncedDesktopApps().isEmpty {
+                self.vmManager.requestAppsSync()
+            }
+            self.settingsWindow?.showWindow()
+        }
+    }
+
+    // MARK: - StatusBarActionsDelegate
+
+    public func statusSnapshotForMenu() -> MLTStatusSnapshot { currentStatusSnapshot() }
+    public func desktopAppsForMenu() -> [MLTDesktopApp] { syncedDesktopApps() }
+    public func linkedAppKeysForMenu() -> Set<String> { Set(currentConfig().linkedApps) }
+
+    public func didSelectOpenSettings() {
+        openSettingsWindow()
+    }
+
+    public func didToggleAppLink(_ app: MLTDesktopApp) {
+        let key = MLTConfig.appLinkKey(arch: app.arch, id: app.id)
+        let currentlyLinked = currentConfig().linkedApps.contains(key)
+        _ = try? setAppLinked(query: key, arch: app.arch, linked: !currentlyLinked)
+    }
+
+    public func didSelectUnlinkAllApps() {
+        _ = try? unlinkAllApps()
+    }
+
+    public func didSelectOpenTerminal(arch: MLTArch) {
+        ITermIntegration.openTerminal(arch: arch)
+    }
+
+    public func didSelectLaunchApp(_ app: MLTDesktopApp) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? self.vmManager.launchDesktopApp(arch: app.arch, desktopID: app.id)
+        }
+    }
+
+    public func didSelectPowerMode(_ mode: MLTPowerMode) {
+        try? setPowerMode(mode)
+    }
+
+    public func didSelectPauseVM() {
+        vmManager.pauseVM(reason: "menu bar action")
+    }
+
+    public func didSelectResumeVM() {
+        vmManager.ensureRunning { _ in }
+    }
+
+    public func didSelectStopVM() {
+        vmManager.gracefulStop(reason: "menu bar action")
+    }
+
+    public func didSelectSyncApps() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            if (try? self.vmManager.ensureRunningSync()) != nil {
+                self.vmManager.requestAppsSync()
+            }
+        }
+    }
+
+    public func didSelectInstallITermProfiles() {
+        _ = try? ITermIntegration.installDynamicProfiles()
+    }
+
+    public func didSelectQuit() {
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - SettingsWindowDelegate
+
+    public func settingsSnapshot() -> MLTStatusSnapshot { currentStatusSnapshot() }
+    public func settingsConfig() -> MLTConfig { currentConfig() }
+    public func settingsDiscoveredApps() -> [MLTDesktopApp] { syncedDesktopApps() }
+
+    public func settingsDidSaveConfig(_ newCfg: MLTConfig) {
+        let prevSameFolder = currentConfig().itermOpenTabInSameFolder
+        try? newCfg.save()
+        configLock.withLock { self.config = newCfg }
+        vmManager.updateConfig(newCfg)
+        powerManager.updateConfig(newCfg)
+        waylandCompositor.updateConfig(newCfg)
+        appBundleSync.syncTerminalLauncherApps(arm64Enabled: newCfg.linkArm64TerminalApp, x86Enabled: newCfg.linkX86TerminalApp)
+        appBundleSync.applyLinkedKeys(Set(newCfg.linkedApps))
+        if newCfg.itermOpenTabInSameFolder != prevSameFolder {
+            ITermIntegration.applySameFolderTabSetting(newCfg.itermOpenTabInSameFolder)
+        }
+        statusBar?.refresh(snapshot: currentStatusSnapshot())
+        settingsWindow?.refresh()
+    }
+
+    public func settingsDidToggleAppLink(arch: MLTArch, desktopID: String, linked: Bool) {
+        let key = MLTConfig.appLinkKey(arch: arch, id: desktopID)
+        _ = try? setAppLinked(query: key, arch: arch, linked: linked)
+        settingsWindow?.refresh()
+    }
+
+    public func settingsDidUnlinkAllApps() {
+        _ = try? unlinkAllApps()
+        settingsWindow?.refresh()
+    }
+
+    public func settingsDidLaunchApp(_ app: MLTDesktopApp) {
+        didSelectLaunchApp(app)
+    }
+
+    public func settingsDidRequestRescanApps() {
+        didSelectSyncApps()
+    }
+
+    public func settingsDidRequestVMStart() {
+        didSelectResumeVM()
+    }
+
+    public func settingsDidRequestVMPause() {
+        didSelectPauseVM()
+    }
+
+    public func settingsDidRequestVMStop() {
+        didSelectStopVM()
+    }
+
+    public func settingsDidRequestInstallITermProfiles() -> String {
+        let sameDir = currentConfig().itermOpenTabInSameFolder
+        if let url = try? ITermIntegration.installDynamicProfiles(openTabInSameFolder: sameDir) {
+            ITermIntegration.configureMacOSDefaultProfileSameFolder(sameDir)
+            return "Updated iTerm2 profiles (\(url.lastPathComponent)) & same-folder tab setting"
+        }
+        return "Failed to install iTerm2 profiles."
+    }
+
+    public func settingsDidRequestOpenTerminal(arch: MLTArch) {
+        didSelectOpenTerminal(arch: arch)
+    }
+
+    public func settingsWindowDidOpen() {
+        isSettingsWindowOpen = true
+        updateActivationPolicy()
+    }
+
+    public func settingsWindowDidClose() {
+        isSettingsWindowOpen = false
+        updateActivationPolicy()
+    }
+}
