@@ -30,6 +30,8 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var archFilter: Int = 0 // 0 = All, 1 = ARM64, 2 = x86_64
     @Published public var selectedTab: Int = 0
     @Published public var bannerMessage: String?
+    @Published public var itermInstalled: Bool = ITermIntegration.isITermInstalled()
+    @Published public var macOSDefaultSameFolderActive: Bool? = ITermIntegration.isMacOSDefaultProfileSameFolderEnabled()
 
     public weak var delegate: SettingsWindowDelegate?
 
@@ -44,6 +46,8 @@ public final class SettingsViewModel: ObservableObject {
         self.config = d.settingsConfig()
         self.status = d.settingsSnapshot()
         self.discoveredApps = d.settingsDiscoveredApps()
+        self.itermInstalled = ITermIntegration.isITermInstalled()
+        self.macOSDefaultSameFolderActive = ITermIntegration.isMacOSDefaultProfileSameFolderEnabled()
     }
 
     public var filteredApps: [MLTDesktopApp] {
@@ -67,10 +71,10 @@ public final class SettingsViewModel: ObservableObject {
         refreshFromDelegate()
     }
 
-    public func saveConfig() {
+    public func saveConfig(banner: String = "Settings saved.") {
         delegate?.settingsDidSaveConfig(config)
         refreshFromDelegate()
-        showBanner("Settings saved.")
+        showBanner(banner)
     }
 
     public func showBanner(_ msg: String) {
@@ -132,17 +136,23 @@ private struct MLTSettingsRootView: View {
                     }
                     .tag(0)
 
+                ITermSettingsTab(vm: vm)
+                    .tabItem {
+                        Label("iTerm2 & Tabs", systemImage: "rectangle.stack")
+                    }
+                    .tag(1)
+
                 PowerSettingsTab(vm: vm)
                     .tabItem {
                         Label("Power & Battery", systemImage: "battery.100.bolt")
                     }
-                    .tag(1)
+                    .tag(2)
 
                 GeneralVMSettingsTab(vm: vm)
                     .tabItem {
                         Label("General & VM", systemImage: "cpu")
                     }
-                    .tag(2)
+                    .tag(3)
             }
             .padding(16)
 
@@ -159,7 +169,124 @@ private struct MLTSettingsRootView: View {
                 .background(Color(nsColor: .controlBackgroundColor))
             }
         }
-        .frame(minWidth: 620, minHeight: 500)
+        .frame(minWidth: 640, minHeight: 520)
+    }
+}
+
+// MARK: - Tab 2: iTerm2 & Terminal Tabs Settings
+
+private struct ITermSettingsTab: View {
+    @ObservedObject var vm: SettingsViewModel
+
+    private var macOSStatusText: String {
+        guard vm.itermInstalled else { return "iTerm2 not installed" }
+        switch vm.macOSDefaultSameFolderActive {
+        case .some(true): return "macOS Default: Same folder"
+        case .some(false): return "macOS Default: Home (~)"
+        case .none: return "macOS Default: Not configured yet"
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                GroupBox("New Tab Working Directory (iTerm2)") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Open new iTerm2 tab in same folder (Linux & native macOS)")
+                                    .font(.body.weight(.semibold))
+                                Text("When enabled, Cmd+T (and Ctrl+T in Linux) opens a new tab in the current working directory for both Linux terminals (ARM64 / x86_64) and iTerm2's native macOS Default profile. iTerm2 always keeps native macOS as your default startup profile.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { vm.config.itermOpenTabInSameFolder },
+                                set: { enabled in
+                                    vm.config.itermOpenTabInSameFolder = enabled
+                                    vm.saveConfig(banner: enabled
+                                        ? "Same-folder tabs enabled for Linux & native macOS (restart iTerm2 if open)."
+                                        : "Same-folder tabs disabled for Linux & native macOS (restart iTerm2 if open).")
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                        }
+
+                        Divider()
+
+                        HStack(spacing: 8) {
+                            Label(vm.itermInstalled ? "iTerm2 detected" : "iTerm2 not found", systemImage: vm.itermInstalled ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundColor(vm.itermInstalled ? .green : .orange)
+                            Text("•")
+                                .foregroundColor(.secondary)
+                            Text("Linux Tabs: \(vm.config.itermOpenTabInSameFolder ? "Same folder" : "Home (~)")")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Text("•")
+                                .foregroundColor(.secondary)
+                            Text(macOSStatusText)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+
+                        Text("Tip: Changes to Linux tabs apply immediately. If iTerm2 is already running, quit and reopen iTerm2 (Cmd+Q) so the native macOS Default profile picks up the change.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(8)
+                }
+
+                GroupBox("Linux Terminal Shortcuts") {
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Ctrl+T opens new Linux tab (in addition to Cmd+T)")
+                                .font(.body.weight(.semibold))
+                            Text("Intercepts Ctrl+T inside Linux ARM64 and x86_64 terminals to open another Linux tab of the same architecture.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { vm.config.ctrlTOpensNewTab },
+                            set: { enabled in
+                                vm.config.ctrlTOpensNewTab = enabled
+                                vm.saveConfig(banner: enabled ? "Ctrl+T shortcut enabled for Linux tabs." : "Ctrl+T shortcut disabled.")
+                            }
+                        ))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                    }
+                    .padding(8)
+                }
+
+                GroupBox("iTerm2 Dynamic Profiles") {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Linux arm64 Terminal & Linux x86_64 Terminal")
+                                .font(.body.weight(.medium))
+                            Text("Stored in ~/Library/Application Support/iTerm2/DynamicProfiles/MacLinuxSubsystem.json")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button("Install / Refresh Profiles") {
+                            let msg = vm.delegate?.settingsDidRequestInstallITermProfiles() ?? "Done"
+                            vm.refreshFromDelegate()
+                            vm.showBanner(msg)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(8)
+                }
+            }
+            .padding(.top, 4)
+        }
     }
 }
 
@@ -545,51 +672,55 @@ private struct GeneralVMSettingsTab: View {
                 }
 
                 GroupBox("Architecture, Keyboard & Resources") {
-                    Form {
-                        Picker("x86_64 Execution Engine:", selection: $vm.config.x86Backend) {
-                            Text("Auto (Apple Rosetta → QEMU fallback)").tag(MLTX86Backend.auto)
-                            Text("Apple Rosetta for Linux").tag(MLTX86Backend.rosetta)
-                            Text("QEMU User Emulation").tag(MLTX86Backend.qemu)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("x86_64 Execution Engine:")
+                                .frame(width: 210, alignment: .leading)
+                            Picker("", selection: $vm.config.x86Backend) {
+                                Text("Auto (Apple Rosetta → QEMU fallback)").tag(MLTX86Backend.auto)
+                                Text("Apple Rosetta for Linux").tag(MLTX86Backend.rosetta)
+                                Text("QEMU User Emulation").tag(MLTX86Backend.qemu)
+                            }
+                            .labelsHidden()
                         }
 
-                        Picker("Wayland GUI Keyboard Layout:", selection: $vm.config.keyboardLayout) {
-                            Text("Auto — Mirror macOS Layout (e.g. AltGr WEur / Alt+a → ä)").tag(MLTKeyboardLayout.auto)
-                            Text("DE (US) — Built-in AltGr Umlauts").tag(MLTKeyboardLayout.deUS)
-                            Text("US").tag(MLTKeyboardLayout.us)
-                            Text("DE").tag(MLTKeyboardLayout.de)
+                        HStack {
+                            Text("Wayland GUI Keyboard Layout:")
+                                .frame(width: 210, alignment: .leading)
+                            Picker("", selection: $vm.config.keyboardLayout) {
+                                Text("Auto — Mirror macOS Layout (e.g. AltGr WEur / Alt+a → ä)").tag(MLTKeyboardLayout.auto)
+                                Text("DE (US) — Built-in AltGr Umlauts").tag(MLTKeyboardLayout.deUS)
+                                Text("US").tag(MLTKeyboardLayout.us)
+                                Text("DE").tag(MLTKeyboardLayout.de)
+                            }
+                            .labelsHidden()
                         }
 
-                        Stepper("CPU Cores (next boot): \(vm.config.cpuCount)", value: $vm.config.cpuCount, in: 1...16)
+                        Divider()
 
-                        Stepper("Max RAM (next boot): \(vm.config.memoryMB) MB", value: $vm.config.memoryMB, in: 1024...16384, step: 512)
+                        HStack {
+                            Text("CPU Cores (next boot):")
+                                .frame(width: 210, alignment: .leading)
+                            Stepper("\(vm.config.cpuCount) cores", value: $vm.config.cpuCount, in: 1...16)
+                        }
 
-                        Stepper("Min Balloon RAM (idle): \(vm.config.minBalloonMemoryMB) MB", value: $vm.config.minBalloonMemoryMB, in: 256...2048, step: 128)
+                        HStack {
+                            Text("Max RAM (next boot):")
+                                .frame(width: 210, alignment: .leading)
+                            Stepper("\(vm.config.memoryMB) MB", value: $vm.config.memoryMB, in: 1024...16384, step: 512)
+                        }
 
-                        Toggle("Open new iTerm2 tab in same folder (Linux & native macOS)", isOn: Binding(
-                            get: { vm.config.itermOpenTabInSameFolder },
-                            set: {
-                                vm.config.itermOpenTabInSameFolder = $0
-                                vm.saveConfig()
-                            }
-                        ))
-
-                        Toggle("Ctrl+T opens new Linux tab (in addition to Cmd+T)", isOn: Binding(
-                            get: { vm.config.ctrlTOpensNewTab },
-                            set: {
-                                vm.config.ctrlTOpensNewTab = $0
-                                vm.saveConfig()
-                            }
-                        ))
+                        HStack {
+                            Text("Min Balloon RAM (idle):")
+                                .frame(width: 210, alignment: .leading)
+                            Stepper("\(vm.config.minBalloonMemoryMB) MB", value: $vm.config.minBalloonMemoryMB, in: 256...2048, step: 128)
+                        }
                     }
-                    .padding(6)
+                    .padding(8)
                 }
 
-                GroupBox("Terminals & Diagnostics") {
+                GroupBox("Diagnostics & Config") {
                     HStack(spacing: 10) {
-                        Button("Install / Refresh iTerm2 Profiles") {
-                            let msg = vm.delegate?.settingsDidRequestInstallITermProfiles() ?? "Done"
-                            vm.showBanner(msg)
-                        }
                         Button("Reveal Logs") {
                             try? MLTPaths.ensureDirectories()
                             NSWorkspace.shared.open(MLTPaths.logsDir)
@@ -607,7 +738,7 @@ private struct GeneralVMSettingsTab: View {
                     .padding(6)
                 }
 
-                Text("Note: Switch between Ubuntu 26.04 LTS and Debian 13 anytime via `mlt init --distro debian-13 --force` (or `--distro ubuntu-26.04 --force`). macOS Terminal.app and your default iTerm2 profile are never modified.")
+                Text("Note: Switch between Ubuntu 26.04 LTS and Debian 13 anytime via `mls init --distro debian-13 --force` (or `--distro ubuntu-26.04 --force`). macOS Terminal.app is never modified, and iTerm2 always keeps native macOS as your default profile.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -651,8 +782,8 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
                 let win = NSWindow(contentViewController: hosting)
                 win.title = "MacLinuxSubsystem Settings"
                 win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-                win.setContentSize(NSSize(width: 660, height: 540))
-                win.minSize = NSSize(width: 580, height: 460)
+                win.setContentSize(NSSize(width: 680, height: 580))
+                win.minSize = NSSize(width: 640, height: 520)
                 win.isReleasedWhenClosed = false
                 win.delegate = self
                 win.center()

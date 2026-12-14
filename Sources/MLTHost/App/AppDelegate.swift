@@ -260,6 +260,7 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         powerManager.updateConfig(cfg)
         waylandCompositor.updateConfig(cfg)
         statusBar?.refresh(snapshot: currentStatusSnapshot())
+        settingsWindow?.refresh()
         return cfg
     }
 
@@ -372,6 +373,7 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
     public func statusSnapshotForMenu() -> MLTStatusSnapshot { currentStatusSnapshot() }
     public func desktopAppsForMenu() -> [MLTDesktopApp] { syncedDesktopApps() }
     public func linkedAppKeysForMenu() -> Set<String> { Set(currentConfig().linkedApps) }
+    public func isITermSameFolderTabEnabledForMenu() -> Bool { currentConfig().itermOpenTabInSameFolder }
 
     public func didSelectOpenSettings() {
         openSettingsWindow()
@@ -421,8 +423,20 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         }
     }
 
+    public func didToggleITermSameFolderTab() {
+        var cfg = currentConfig()
+        cfg.itermOpenTabInSameFolder.toggle()
+        try? cfg.save()
+        configLock.withLock { self.config = cfg }
+        ITermIntegration.applySameFolderTabSetting(cfg.itermOpenTabInSameFolder)
+        statusBar?.refresh(snapshot: currentStatusSnapshot())
+        settingsWindow?.refresh()
+    }
+
     public func didSelectInstallITermProfiles() {
-        _ = try? ITermIntegration.installDynamicProfiles()
+        let sameDir = currentConfig().itermOpenTabInSameFolder
+        ITermIntegration.applySameFolderTabSetting(sameDir)
+        settingsWindow?.refresh()
     }
 
     public func didSelectQuit() {

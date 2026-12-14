@@ -6,6 +6,7 @@ public protocol StatusBarActionsDelegate: AnyObject {
     func statusSnapshotForMenu() -> MLTStatusSnapshot
     func desktopAppsForMenu() -> [MLTDesktopApp]
     func linkedAppKeysForMenu() -> Set<String>
+    func isITermSameFolderTabEnabledForMenu() -> Bool
     func didSelectOpenSettings()
     func didSelectOpenTerminal(arch: MLTArch)
     func didSelectLaunchApp(_ app: MLTDesktopApp)
@@ -16,6 +17,7 @@ public protocol StatusBarActionsDelegate: AnyObject {
     func didSelectResumeVM()
     func didSelectStopVM()
     func didSelectSyncApps()
+    func didToggleITermSameFolderTab()
     func didSelectInstallITermProfiles()
     func didSelectQuit()
 }
@@ -208,6 +210,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let sameFolderItem = NSMenuItem(
+            title: "iTerm2: New Tab in Same Folder (Linux & macOS)",
+            action: #selector(toggleITermSameFolder),
+            keyEquivalent: ""
+        )
+        sameFolderItem.target = self
+        sameFolderItem.state = delegate.isITermSameFolderTabEnabledForMenu() ? .on : .off
+        menu.addItem(sameFolderItem)
+
         let itermItem = NSMenuItem(title: "Install / Refresh iTerm2 Profiles", action: #selector(installITerm), keyEquivalent: "")
         itermItem.target = self
         menu.addItem(itermItem)
@@ -249,6 +260,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func resumeVM() { delegate?.didSelectResumeVM() }
     @objc private func stopVM() { delegate?.didSelectStopVM() }
     @objc private func syncApps() { delegate?.didSelectSyncApps() }
+    @objc private func toggleITermSameFolder() { delegate?.didToggleITermSameFolderTab() }
     @objc private func installITerm() { delegate?.didSelectInstallITermProfiles() }
     @objc private func quitApp() { delegate?.didSelectQuit() }
 

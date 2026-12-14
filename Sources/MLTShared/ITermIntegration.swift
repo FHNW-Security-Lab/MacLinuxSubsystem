@@ -96,16 +96,62 @@ public enum ITermIntegration {
         return configureMacOSDefaultProfileSameFolder(enabled)
     }
 
+    /// Reads iTerm2 preferences from cfprefsd (`defaults export`) with fallback to the plist file on disk.
+    private static func loadITermPreferences() -> [String: Any]? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+        proc.arguments = ["export", "com.googlecode.iterm2", "-"]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        if (try? proc.run()) != nil {
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            if proc.terminationStatus == 0, !data.isEmpty,
+               let root = (try? PropertyListSerialization.propertyList(from: data, options: [.mutableContainersAndLeaves], format: nil)) as? [String: Any] {
+                return root
+            }
+        }
+
+        let plistURL = MLTPaths.homeDirectory
+            .appendingPathComponent("Library/Preferences/com.googlecode.iterm2.plist")
+        guard FileManager.default.fileExists(atPath: plistURL.path),
+              let data = try? Data(contentsOf: plistURL),
+              let root = (try? PropertyListSerialization.propertyList(from: data, options: [.mutableContainersAndLeaves], format: nil)) as? [String: Any] else {
+            return nil
+        }
+        return root
+    }
+
+    /// Returns whether iTerm2's native macOS Default profile is currently configured to reuse the previous directory for new tabs.
+    public static func isMacOSDefaultProfileSameFolderEnabled() -> Bool? {
+        guard let root = loadITermPreferences(),
+              let bookmarks = root["New Bookmarks"] as? [[String: Any]] else {
+            return nil
+        }
+        let defaultGUID = root["Default Bookmark Guid"] as? String
+        for i in 0..<bookmarks.count {
+            let guid = bookmarks[i]["Guid"] as? String
+            let isDynamic = bookmarks[i]["Dynamic Profile Filename"] != nil
+            if (defaultGUID != nil && guid == defaultGUID) || (defaultGUID == nil && i == 0 && !isDynamic) {
+                let customDir = bookmarks[i]["Custom Directory"] as? String ?? "No"
+                if customDir == "Recycle" { return true }
+                if customDir == "Advanced" {
+                    let tabOpt = bookmarks[i]["AWDS Tab Option"] as? String ?? "No"
+                    return tabOpt == "Recycle"
+                }
+                return false
+            }
+        }
+        return nil
+    }
+
     /// Updates iTerm2's native macOS Default profile in `com.googlecode.iterm2.plist` so new tabs
     /// and split panes reuse the previous session's directory when `enabled == true`, while keeping
     /// new windows in `$HOME` and preventing startup window restoration from reopening Linux tabs.
     @discardableResult
     public static func configureMacOSDefaultProfileSameFolder(_ enabled: Bool) -> Bool {
-        let plistURL = MLTPaths.homeDirectory
-            .appendingPathComponent("Library/Preferences/com.googlecode.iterm2.plist")
-        guard FileManager.default.fileExists(atPath: plistURL.path),
-              let data = try? Data(contentsOf: plistURL),
-              var root = (try? PropertyListSerialization.propertyList(from: data, options: [.mutableContainersAndLeaves], format: nil)) as? [String: Any],
+        guard var root = loadITermPreferences(),
               var bookmarks = root["New Bookmarks"] as? [[String: Any]] else {
             return false
         }
@@ -139,11 +185,14 @@ public enum ITermIntegration {
         guard let outData = try? PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0) else {
             return false
         }
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mls-iterm2-\(UUID().uuidString).plist")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
         do {
-            try outData.write(to: plistURL, options: .atomic)
+            try outData.write(to: tmpURL, options: .atomic)
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-            proc.arguments = ["import", "com.googlecode.iterm2", plistURL.path]
+            proc.arguments = ["import", "com.googlecode.iterm2", tmpURL.path]
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = FileHandle.nullDevice
             try proc.run()
