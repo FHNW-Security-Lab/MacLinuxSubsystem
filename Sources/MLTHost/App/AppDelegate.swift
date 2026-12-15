@@ -43,7 +43,7 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         statusBar?.delegate = self
         statusBar?.refresh(snapshot: currentStatusSnapshot())
 
-        // Enforce default terminal launchers (/Applications/Linux arm64|x86_64 Terminal.app)
+        // Enforce default terminal launchers (/Applications/LTerm(Arm).app & LTerm(x86_64).app)
         // and explicit opt-in linkedApps policy (/Applications/Linux Apps/) on launch
         let cfg = currentConfig()
         appBundleSync.syncTerminalLauncherApps(arm64Enabled: cfg.linkArm64TerminalApp, x86Enabled: cfg.linkX86TerminalApp)

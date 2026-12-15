@@ -1,8 +1,8 @@
 # MacLinuxSubsystem (`mls` / `mlt`)
 
-Native Apple Silicon macOS Linux subsystem powered by Apple's `Virtualization.framework` — running **ARM64** and **x86_64** Linux side-by-side without a visible VM window, with **zero-X11 native Wayland GUI apps**, default `/Applications/Linux arm64 Terminal.app` & `/Applications/Linux x86_64 Terminal.app`, opt-in `/Applications/Linux Apps/*.app` launchers, optional **iTerm2** integration, and strict **macOS Power Saving (Modes 1–3)**.
+Native Apple Silicon macOS Linux subsystem powered by Apple's `Virtualization.framework` — running **ARM64** and **x86_64** Linux side-by-side without a visible VM window, with **zero-X11 native Wayland GUI apps**, default `/Applications/LTerm(Arm).app` & `/Applications/LTerm(x86_64).app`, opt-in `/Applications/Linux Apps/*.app` launchers, optional **iTerm2** integration, and strict **macOS Power Saving (Modes 1–3)**.
 
-> **macOS Terminal & iTerm2 remain untouched**: `MacLinuxSubsystem` never overwrites macOS `Terminal.app` or changes iTerm2's default macOS startup profile. It only adds two optional iTerm2 Dynamic Profiles (`Linux arm64 Terminal` and `Linux x86_64 Terminal`), and also works from any terminal via `mls shell` or with native Linux Wayland terminals (such as `foot`, `alacritty`, or `kitty`).
+> **macOS Terminal & iTerm2 remain untouched**: `MacLinuxSubsystem` never overwrites macOS `Terminal.app` or changes iTerm2's default macOS startup profile. It only adds two optional iTerm2 Dynamic Profiles (`LTerm(Arm)` and `LTerm(x86_64)`), and also works from any terminal via `mls shell` or with native Linux Wayland terminals (such as `foot`, `alacritty`, or `kitty`).
 
 ## Highlights
 
@@ -15,10 +15,10 @@ Native Apple Silicon macOS Linux subsystem powered by Apple's `Virtualization.fr
   - Maps every Linux Wayland `xdg_toplevel` directly to a native Retina macOS `NSWindow` (`scale = 2`), popups to floating `NSPanel`s, plus bidirectional macOS `NSPasteboard` ↔ Wayland clipboard sync.
   - **Dynamic macOS Keyboard Layout Mirroring**: Introspects your active macOS layout (e.g. `AltGr WEur` / `de (us)` with `Option+a` → `ä`, `Option+o` → `ö`, `Option+u` → `ü`, `Option+s` → `ß`, `Option+e` → `€`) directly into XKB via `UCKeyTranslate`.
 - **Seamless iTerm2 Integration (Optional)**:
-  - Adds two Dynamic Profiles (`Linux arm64 Terminal` and `Linux x86_64 Terminal`) without modifying macOS `Terminal.app` or changing iTerm2's default macOS startup profile.
+  - Adds two Dynamic Profiles (`LTerm(Arm)` and `LTerm(x86_64)`) without modifying macOS `Terminal.app` or changing iTerm2's default macOS startup profile.
   - **Open New Tab in Same Folder (Linux & macOS)**: Configurable toggle in **Settings → iTerm2 & Tabs**, the **Menu Bar dropdown**, and `mls config set same-folder-tab true|false` — enabling same-directory new tabs (`Cmd+T` / `Ctrl+T` / `Cmd+D`) for **both** Linux terminals (tracking each tab's exact Linux `$PWD` via OSC 7) and iTerm2's native macOS `Default` profile.
 - **Opt-In `/Applications/Linux Apps/*.app` Launchers (Default: None)** + Default Terminal Apps:
-  - `/Applications/Linux arm64 Terminal.app` and `/Applications/Linux x86_64 Terminal.app` are enabled by default (toggleable in Settings).
+  - `/Applications/LTerm(Arm).app` and `/Applications/LTerm(x86_64).app` are enabled by default (toggleable in Settings).
   - Linux GUI apps are **opt-in** (default: none linked) — toggle individual apps in **Settings → Linux Apps**, the menu bar, or via `mls apps link <app>` / `mls apps unlink <app>`.
 - **macOS Power Saving (Live-Switchable Modes 1–3)**:
   - **Mode 1 (`balanced`, default)**: Auto-pauses (`vm.pause()`, **0% CPU**, ~30 ms wake) after 60 s AC / 30 s Battery / 15 s Low Power Mode, then suspends to disk / stops after 15 min AC / 5 min Battery to reclaim 100% of RAM.
@@ -42,7 +42,7 @@ This builds and ad-hoc signs `/Applications/MacLinuxSubsystem.app` with `com.app
 # Provision Ubuntu 26.04 LTS (ARM64 + x86_64) — or use --distro debian-13
 mlt init --distro ubuntu-26.04
 
-# Open interactive terminals (or pick "Linux (ARM64)" / "Linux (x86_64)" in iTerm2)
+# Open interactive terminals (or pick "LTerm(Arm)" / "LTerm(x86_64)" in iTerm2)
 mlt shell                  # native ARM64 Linux
 mlt shell --arch x86_64    # x86_64 Linux via Rosetta
 

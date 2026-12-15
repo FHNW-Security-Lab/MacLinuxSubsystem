@@ -96,11 +96,18 @@ public enum MLTPaths {
     }
 
     public static var arm64TerminalApp: URL {
-        applicationsDir.appendingPathComponent("Linux arm64 Terminal.app", isDirectory: true)
+        applicationsDir.appendingPathComponent("LTerm(Arm).app", isDirectory: true)
     }
 
     public static var x86TerminalApp: URL {
-        applicationsDir.appendingPathComponent("Linux x86_64 Terminal.app", isDirectory: true)
+        applicationsDir.appendingPathComponent("LTerm(x86_64).app", isDirectory: true)
+    }
+
+    public static var legacyTerminalApps: [URL] {
+        [
+            applicationsDir.appendingPathComponent("Linux arm64 Terminal.app", isDirectory: true),
+            applicationsDir.appendingPathComponent("Linux x86_64 Terminal.app", isDirectory: true)
+        ]
     }
 
     public static var itermDynamicProfilesDir: URL {

@@ -97,11 +97,11 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         // Terminals
-        let armItem = NSMenuItem(title: "New Linux arm64 Terminal", action: #selector(openARM64Terminal), keyEquivalent: "1")
+        let armItem = NSMenuItem(title: "New LTerm(Arm)", action: #selector(openARM64Terminal), keyEquivalent: "1")
         armItem.target = self
         menu.addItem(armItem)
 
-        let x86Item = NSMenuItem(title: "New Linux x86_64 Terminal", action: #selector(openX86Terminal), keyEquivalent: "2")
+        let x86Item = NSMenuItem(title: "New LTerm(x86_64)", action: #selector(openX86Terminal), keyEquivalent: "2")
         x86Item.target = self
         menu.addItem(x86Item)
 

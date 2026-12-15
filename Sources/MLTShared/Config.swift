@@ -105,7 +105,7 @@ public struct MLTConfig: Codable, Equatable, Sendable {
     /// Linux username created inside the VM (defaults to current macOS username, sanitized).
     public var linuxUsername: String = MLTConfig.defaultLinuxUsername()
 
-    /// Built-in terminal launcher apps in `/Applications` (`Linux arm64 Terminal.app` & `Linux x86_64 Terminal.app`).
+    /// Built-in terminal launcher apps in `/Applications` (`LTerm(Arm).app` & `LTerm(x86_64).app`).
     /// Enabled by default; can be toggled off anytime in Settings.
     public var linkArm64TerminalApp: Bool = true
     public var linkX86TerminalApp: Bool = true

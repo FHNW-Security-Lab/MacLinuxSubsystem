@@ -51,12 +51,22 @@ public final class AppBundleSync: @unchecked Sendable {
 
     private func writeTerminalLauncherApps(arm64Enabled: Bool, x86Enabled: Bool) {
         let mltBin = ITermIntegration.resolvedMLTPath()
+        let fm = FileManager.default
+
+        // Clean up legacy managed launcher bundles from earlier naming (`Linux arm64/x86_64 Terminal.app`)
+        for legacyURL in MLTPaths.legacyTerminalApps {
+            let marker = legacyURL.appendingPathComponent("Contents/Resources/mlt-managed.json")
+            if fm.fileExists(atPath: marker.path) {
+                try? fm.removeItem(at: legacyURL)
+                MLTLogger.shared.log("Removed legacy launcher \(legacyURL.lastPathComponent)")
+            }
+        }
+
         let entries: [(URL, String, MLTArch, Bool)] = [
-            (MLTPaths.arm64TerminalApp, "Linux arm64 Terminal", .arm64, arm64Enabled),
-            (MLTPaths.x86TerminalApp, "Linux x86_64 Terminal", .x86_64, x86Enabled)
+            (MLTPaths.arm64TerminalApp, "LTerm(Arm)", .arm64, arm64Enabled),
+            (MLTPaths.x86TerminalApp, "LTerm(x86_64)", .x86_64, x86Enabled)
         ]
 
-        let fm = FileManager.default
         for (bundleURL, displayName, arch, enabled) in entries {
             if enabled {
                 do {

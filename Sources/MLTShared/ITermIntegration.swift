@@ -23,7 +23,7 @@ public enum ITermIntegration {
         FileManager.default.fileExists(atPath: MLTPaths.homeDirectory.appendingPathComponent("Applications/iTerm.app").path)
     }
 
-    /// Writes Dynamic Profiles (`Linux arm64 Terminal` and `Linux x86_64 Terminal`) so iTerm2 discovers them automatically.
+    /// Writes Dynamic Profiles (`LTerm(Arm)` and `LTerm(x86_64)`) so iTerm2 discovers them automatically.
     @discardableResult
     public static func installDynamicProfiles(mltPath: String? = nil, openTabInSameFolder: Bool? = nil) throws -> URL {
         let bin = mltPath ?? resolvedMLTPath()
@@ -56,24 +56,24 @@ public enum ITermIntegration {
         let payload: [String: Any] = [
             "Profiles": [
                 [
-                    "Name": "Linux arm64 Terminal",
+                    "Name": "LTerm(Arm)",
                     "Guid": arm64ProfileGUID,
                     "Custom Command": "Yes",
                     "Command": "\"\(bin)\" shell --arch arm64\(sameDirFlag)",
                     "Tags": ["Linux", "ARM64", "MacLinuxSubsystem"],
-                    "Badge Text": "Linux arm64",
+                    "Badge Text": "LTerm(Arm)",
                     "Title Components": 2,
                     "Keyboard Map": linuxKeyMap,
                     "Unlimited Scrollback": false,
                     "Scrollback Lines": 10000
                 ],
                 [
-                    "Name": "Linux x86_64 Terminal",
+                    "Name": "LTerm(x86_64)",
                     "Guid": x86ProfileGUID,
                     "Custom Command": "Yes",
                     "Command": "\"\(bin)\" shell --arch x86_64\(sameDirFlag)",
                     "Tags": ["Linux", "x86_64", "MacLinuxSubsystem"],
-                    "Badge Text": "Linux x86_64",
+                    "Badge Text": "LTerm(x86_64)",
                     "Title Components": 2,
                     "Keyboard Map": linuxKeyMap,
                     "Unlimited Scrollback": false,
@@ -205,11 +205,11 @@ public enum ITermIntegration {
 
     /// Opens (or brings to front) a Linux shell in iTerm2 using the installed Dynamic Profile,
     /// or falls back to macOS Terminal.app.
-    /// When `reuseExisting` is true (e.g. clicking `Linux arm64 Terminal.app`), an existing background/minimized
+    /// When `reuseExisting` is true (e.g. clicking `LTerm(Arm).app`), an existing background/minimized
     /// Linux terminal window for that arch is raised to front instead of getting lost behind other apps.
     public static func openTerminal(arch: MLTArch, reuseExisting: Bool = false) {
         let bin = resolvedMLTPath()
-        let profileName = arch == .arm64 ? "Linux arm64 Terminal" : "Linux x86_64 Terminal"
+        let profileName = arch == .arm64 ? "LTerm(Arm)" : "LTerm(x86_64)"
         let script: String
         if isITermInstalled() {
             _ = try? installDynamicProfiles(mltPath: bin)
@@ -259,7 +259,7 @@ public enum ITermIntegration {
     /// Opens a new tab in the current iTerm2 window with the same Linux arch (and same directory when enabled).
     public static func openNewTabInCurrentWindow(arch: MLTArch, cwd: String?) {
         let bin = resolvedMLTPath()
-        let profileName = arch == .arm64 ? "Linux arm64 Terminal" : "Linux x86_64 Terminal"
+        let profileName = arch == .arm64 ? "LTerm(Arm)" : "LTerm(x86_64)"
         let reuseDir = MLTConfig.load().itermOpenTabInSameFolder
 
         // iTerm2's AppleScript `command` parameter splits arguments with double quotes (not single quotes!)

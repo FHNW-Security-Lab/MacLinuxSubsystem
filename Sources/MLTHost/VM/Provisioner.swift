@@ -733,8 +733,10 @@ public final class Provisioner {
         export MLT_ARCH=$(uname -m)
         if [ "$MLT_ARCH" = "aarch64" ]; then
             _MLS_LABEL="arm64"
+            _MLS_TITLE="LTerm(Arm)"
         else
             _MLS_LABEL="$MLT_ARCH"
+            _MLS_TITLE="LTerm(${MLT_ARCH})"
         fi
         if [ -n "${PS1:-}" ]; then
             _mls_update_cwd() {
@@ -745,7 +747,7 @@ public final class Provisioner {
                 *";_mls_update_cwd;"*) ;;
                 *) PROMPT_COMMAND="_mls_update_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
             esac
-            PS1="\\[\\e]0;Linux ${_MLS_LABEL} Terminal — \\w\\a\\]\\[\\033[01;32m\\]\\u@linux-${_MLS_LABEL}\\[\\033[00m\\]:\\[\\033[01;34m\\]\\w\\[\\033[00m\\]\\$ "
+            PS1="\\[\\e]0;${_MLS_TITLE} — \\w\\a\\]\\[\\033[01;32m\\]\\u@linux-${_MLS_LABEL}\\[\\033[00m\\]:\\[\\033[01;34m\\]\\w\\[\\033[00m\\]\\$ "
         fi
         PROF
         mkdir -p /var/lib/mlt/roots/x86_64/etc/profile.d

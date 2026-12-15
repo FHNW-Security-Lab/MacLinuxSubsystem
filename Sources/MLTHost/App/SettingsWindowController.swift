@@ -110,7 +110,7 @@ private struct MLTSettingsRootView: View {
                 Button {
                     vm.delegate?.settingsDidRequestOpenTerminal(arch: .arm64)
                 } label: {
-                    Label("ARM64 Terminal", systemImage: "terminal")
+                    Label("LTerm(Arm)", systemImage: "terminal")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -118,7 +118,7 @@ private struct MLTSettingsRootView: View {
                 Button {
                     vm.delegate?.settingsDidRequestOpenTerminal(arch: .x86_64)
                 } label: {
-                    Label("x86_64 Terminal", systemImage: "cpu")
+                    Label("LTerm(x86_64)", systemImage: "cpu")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -268,7 +268,7 @@ private struct ITermSettingsTab: View {
                 GroupBox("iTerm2 Dynamic Profiles") {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Linux arm64 Terminal & Linux x86_64 Terminal")
+                            Text("LTerm(Arm) & LTerm(x86_64)")
                                 .font(.body.weight(.medium))
                             Text("Stored in ~/Library/Application Support/iTerm2/DynamicProfiles/MacLinuxSubsystem.json")
                                 .font(.caption)
@@ -301,7 +301,7 @@ private struct LinuxAppsSettingsTab: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Applications Folder Integration")
                         .font(.headline)
-                    Text("Linux arm64 & x86_64 Terminal apps are enabled in /Applications by default. Installed Linux GUI apps are opt-in (default: none).")
+                    Text("LTerm(Arm) & LTerm(x86_64) apps are enabled in /Applications by default. Installed Linux GUI apps are opt-in (default: none).")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -319,7 +319,7 @@ private struct LinuxAppsSettingsTab: View {
                     HStack {
                         Image(systemName: "terminal.fill")
                             .foregroundColor(.green)
-                        Text("Linux arm64 Terminal.app")
+                        Text("LTerm(Arm).app")
                             .font(.body.weight(.medium))
                         Text("Native Apple Silicon")
                             .font(.caption)
@@ -344,7 +344,7 @@ private struct LinuxAppsSettingsTab: View {
                     HStack {
                         Image(systemName: "cpu")
                             .foregroundColor(.blue)
-                        Text("Linux x86_64 Terminal.app")
+                        Text("LTerm(x86_64).app")
                             .font(.body.weight(.medium))
                         Text("Rosetta / Emulated")
                             .font(.caption)
