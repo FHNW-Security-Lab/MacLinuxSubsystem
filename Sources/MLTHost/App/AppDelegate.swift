@@ -517,6 +517,92 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         return try out.get()
     }
 
+    public func resizeLinuxDiskAsync(
+        toGB rawTargetGB: Int,
+        progress: @escaping (String) -> Void,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        let targetGB = max(16, min(512, rawTargetGB))
+        guard Provisioner.isProvisioned() else {
+            completion(.failure(VMManagerError.notProvisioned))
+            return
+        }
+        let currentGB = Provisioner.currentDiskLogicalGB()
+        if targetGB == currentGB {
+            completion(.success("Linux disk is already \(currentGB) GB."))
+            return
+        }
+        do {
+            try beginMaintenance()
+        } catch {
+            completion(.failure(error))
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            defer { self.endMaintenance() }
+
+            do {
+                progress("Stopping Linux VM to resize disk (\(currentGB) GB → \(targetGB) GB)...")
+                self.vmManager.stopSync(reason: "resize Linux disk to \(targetGB) GB", timeoutSeconds: 10)
+                try? FileManager.default.removeItem(at: MLTPaths.vmSavedState)
+                self.vmManager.setProvisioningState(true)
+
+                if targetGB > currentGB {
+                    progress("Growing sparse disk image from \(currentGB) GB to \(targetGB) GB...")
+                    try Provisioner.resizeDiskFile(toGB: targetGB)
+                } else {
+                    try Provisioner.shrinkDiskOffline(toGB: targetGB) { msg in
+                        MLTLogger.shared.log("[resize] \(msg)")
+                        progress(msg)
+                    }
+                }
+
+                var cfg = self.currentConfig()
+                cfg.diskSizeGB = targetGB
+                try? cfg.save()
+                self.configLock.withLock { self.config = cfg }
+                self.vmManager.updateConfig(cfg)
+                Provisioner.updateProvisionMarkerDiskSize(toGB: targetGB)
+
+                self.vmManager.setProvisioningState(false)
+                progress("Rebooting Linux VM to apply \(targetGB) GB disk & adjust guest ext4 filesystem...")
+                try self.vmManager.ensureRunningSync(timeoutSeconds: 60)
+
+                progress("Adjusting guest ext4 filesystem (/dev/vda)...")
+                let fsSummary = try self.vmManager.resizeGuestFilesystemSync(timeoutSeconds: 60)
+
+                DispatchQueue.main.async {
+                    self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
+                    self.settingsWindow?.refresh()
+                }
+                let doneMsg = "Resized Linux disk to \(targetGB) GB — \(fsSummary)"
+                MLTLogger.shared.log(doneMsg)
+                completion(.success(doneMsg))
+            } catch {
+                self.vmManager.setProvisioningState(false)
+                DispatchQueue.main.async {
+                    self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
+                    self.settingsWindow?.refresh()
+                }
+                MLTLogger.shared.log("Disk resize failed: \(error.localizedDescription)", level: "ERROR")
+                completion(.failure(error))
+            }
+        }
+    }
+
+    public func resizeLinuxDiskSync(toGB: Int) throws -> String {
+        let sem = DispatchSemaphore(value: 0)
+        var out: Result<String, Error> = .failure(NSError(domain: "mlt", code: 1, userInfo: [NSLocalizedDescriptionKey: "Disk resize cancelled"]))
+        resizeLinuxDiskAsync(toGB: toGB, progress: { _ in }) { res in
+            out = res
+            sem.signal()
+        }
+        sem.wait()
+        return try out.get()
+    }
+
     // MARK: - StatusBarActionsDelegate
 
     public func statusSnapshotForMenu() -> MLTStatusSnapshot { currentStatusSnapshot() }
@@ -679,6 +765,22 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         resetAndReinstallLinuxAsync(
             distro: distro,
             diskSizeGB: diskSizeGB,
+            progress: { msg in
+                DispatchQueue.main.async { progress(msg) }
+            },
+            completion: { res in
+                DispatchQueue.main.async { completion(res) }
+            }
+        )
+    }
+
+    public func settingsDidRequestResizeDisk(
+        toGB: Int,
+        progress: @escaping (String) -> Void,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        resizeLinuxDiskAsync(
+            toGB: toGB,
             progress: { msg in
                 DispatchQueue.main.async { progress(msg) }
             },

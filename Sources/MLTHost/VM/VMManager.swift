@@ -56,6 +56,8 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
 
     private var readyWaiters: [(Result<Void, Error>) -> Void] = []
     private var stopWaiters: [(Result<Void, Error>) -> Void] = []
+    private var resizeFSWaiters: [(Result<String, Error>) -> Void] = []
+    private let resizeFSLock = NSLock()
     private var isBootInProgress: Bool = false
 
     public var state: MLTVMState {
@@ -704,6 +706,18 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
                     self.delegate?.vmManager(self, didReceiveDesktopApps: apps)
                 }
             }
+        case "resize_fs_ack":
+            let ok = msg.ok ?? false
+            let text = msg.message ?? (ok ? "Resized guest filesystem" : "Guest filesystem resize failed")
+            let result: Result<String, Error> = ok
+                ? .success(text)
+                : .failure(NSError(domain: "mlt", code: 5, userInfo: [NSLocalizedDescriptionKey: text]))
+            let waiters: [(Result<String, Error>) -> Void] = resizeFSLock.withLock {
+                let w = resizeFSWaiters
+                resizeFSWaiters.removeAll()
+                return w
+            }
+            for w in waiters { w(result) }
         case "log":
             if let text = msg.message {
                 MLTLogger.shared.log("[guest] \(text)")
@@ -756,6 +770,25 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
     public func launchCommandDetached(arch: MLTArch, command: [String], cwd: String?) throws {
         try ensureRunningSync()
         sendControlMessage(MLTGuestControlMsg(type: "launch_cmd", arch: arch, command: command, cwd: cwd))
+    }
+
+    /// Asks the running guest daemon to run `resize2fs /dev/vda` (online expansion + fstrim) and waits for completion.
+    public func resizeGuestFilesystemSync(timeoutSeconds: TimeInterval = 60) throws -> String {
+        try ensureRunningSync()
+        let sem = DispatchSemaphore(value: 0)
+        var out: Result<String, Error> = .failure(VMManagerError.timeout("resize_fs timed out"))
+        resizeFSLock.withLock {
+            resizeFSWaiters.append { res in
+                out = res
+                sem.signal()
+            }
+        }
+        sendControlMessage(MLTGuestControlMsg(type: "resize_fs"))
+        if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            resizeFSLock.withLock { resizeFSWaiters.removeAll() }
+            throw VMManagerError.timeout("Guest filesystem resize timed out after \(Int(timeoutSeconds))s")
+        }
+        return try out.get()
     }
 
     // MARK: - VSOCK Dial (Port 5001 PTY)

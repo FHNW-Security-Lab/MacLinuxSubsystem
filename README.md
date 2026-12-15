@@ -22,8 +22,8 @@ Native Apple Silicon macOS Linux subsystem powered by Apple's `Virtualization.fr
   - Linux GUI apps are **opt-in** (default: none linked) — toggle individual apps in **Settings → Linux Apps**, the menu bar, or via `mls apps link <app>` / `mls apps unlink <app>`.
 - **macOS VPN & Corporate Firewall Ready**:
   - Built-in **Host/VPN Networking** over Virtio-VSOCK (toggleable live in **Settings → VM & Network**): routes Linux DNS directly through macOS's native resolver (`mDNSResponder` / split-DNS / `/etc/hosts`) and outbound TCP through native macOS host sockets, with automatic VPN interface detection and MTU clamping — works seamlessly with Cisco AnyConnect, GlobalProtect, WireGuard, OpenVPN, Tailscale, and corporate firewalls.
-- **Storage Visibility, Clean Reset & Delete All Data**:
-  - **Settings → Storage & Reset** shows live APFS sparse Linux disk usage (`actual macOS space used / virtual capacity`), cached image size, total storage, plus 1-click **Reset & Reinstall Clean Linux** (choosing Ubuntu 26.04 LTS / Debian 13 and 16–512 GB sparse disk size) and **Delete All Linux Data** (also via `mls reset` and `mls delete-data`).
+- **Storage Visibility, Live/Offline Disk Resize, Clean Reset & Delete All Data**:
+  - **Settings → Storage & Reset** shows live APFS sparse Linux disk usage (`actual macOS space used / virtual capacity`), cached image size, total storage, **Change Virtual Disk Size** (`16–512 GB` — prompts for reboot and automatically resizes both the sparse disk image and the guest `ext4` filesystem while preserving all data), plus 1-click **Reset & Reinstall Clean Linux** and **Delete All Linux Data** (also via `mls resize-disk`, `mls reset`, and `mls delete-data`).
 - **macOS Power Saving (Live-Switchable Modes 1–3)**:
   - **Mode 1 (`balanced`, default)**: Auto-pauses (`vm.pause()`, **0% CPU**, ~30 ms wake) after 60 s AC / 30 s Battery / 15 s Low Power Mode, then suspends to disk / stops after 15 min AC / 5 min Battery to reclaim 100% of RAM.
   - **Mode 2 (`instant`)**: Auto-pauses to 0% CPU while keeping RAM warm for instant ~30 ms wake.
@@ -72,8 +72,9 @@ mlt power mode 1   # Balanced (Pause -> Suspend/Stop)
 mlt power mode 2   # Instant Pause (0% CPU, warm RAM)
 mlt power mode 3   # Aggressive Stop (shutdown after last window closes)
 
-# Storage, clean reset, and full data deletion
+# Storage, disk resize (preserves data), clean reset, and full data deletion
 mls status                         # includes Linux sparse disk usage & VPN status
+mls resize-disk 128 --yes          # reboots VM & resizes disk + guest ext4 filesystem
 mls reset --distro ubuntu-26.04 --disk-gb 64 --yes
 mls delete-data --yes
 

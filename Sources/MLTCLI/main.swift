@@ -395,6 +395,7 @@ private func printUsage() {
       mls settings                       Open the native macOS Settings UI window
       mls config [show|set <key> <val>]  View or update configuration
       mls iterm install                  Install/refresh iTerm2 Dynamic Profiles
+      mls resize-disk <16..512> --yes    Resize Linux disk + guest ext4 filesystem (reboots VM, preserves data)
       mls reset [--distro <id>] [--disk-gb <N>] --yes
                                          Wipe Linux disk and reinstall a clean Linux environment
       mls delete-data --yes              Stop VM and delete all Linux disks, cached images, and data
@@ -745,6 +746,26 @@ case "iterm":
         exit(0)
     } catch {
         fputs("mlt: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+case "resize-disk":
+    guard args.count >= 2, let targetGB = Int(args[1]), targetGB >= 16, targetGB <= 512 else {
+        fputs("Usage: mls resize-disk <16..512> --yes\n", stderr)
+        exit(1)
+    }
+    guard args.contains("--yes") else {
+        fputs("Notice: Resizing the Linux disk to \(targetGB) GB requires rebooting the Linux VM (all Linux files are preserved, and the guest ext4 filesystem is adjusted automatically).\n", stderr)
+        fputs("Re-run with `mls resize-disk \(targetGB) --yes` to proceed (or use Settings → Storage & Reset).\n", stderr)
+        exit(1)
+    }
+    print("Rebooting Linux VM and resizing disk + guest ext4 filesystem to \(targetGB) GB...")
+    do {
+        let resp = try sendControl(MLTControlRequest(action: "resize_disk", diskSizeGB: targetGB))
+        print(resp.message ?? (resp.ok ? "Disk resize complete." : "Disk resize failed"))
+        exit(resp.ok ? 0 : 1)
+    } catch {
+        fputs("mls: \(error.localizedDescription)\n", stderr)
         exit(1)
     }
 

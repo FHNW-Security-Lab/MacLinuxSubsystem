@@ -62,6 +62,31 @@ func setLinuxClock(sec, nsec int64) {
 	}
 }
 
+func resizeGuestRootFS() (bool, string) {
+	resizeBin := "/usr/sbin/resize2fs"
+	if p, err := exec.LookPath("resize2fs"); err == nil {
+		resizeBin = p
+	}
+	out, err := exec.Command(resizeBin, "/dev/vda").CombinedOutput()
+	trimmed := strings.TrimSpace(string(out))
+	if err != nil {
+		log.Printf("resize2fs /dev/vda failed: %v (%s)", err, trimmed)
+		return false, "resize2fs failed: " + trimmed
+	}
+	// Best-effort trim so APFS sparse disk reclaims unused blocks
+	if trimBin, err := exec.LookPath("fstrim"); err == nil {
+		_ = exec.Command(trimBin, "/").Run()
+	}
+	dfOut, _ := exec.Command("/usr/bin/df", "-h", "--output=size,used,avail", "/").Output()
+	lines := strings.Split(strings.TrimSpace(string(dfOut)), "\n")
+	summary := trimmed
+	if len(lines) >= 2 {
+		summary = "Guest ext4 resized (" + strings.Join(strings.Fields(lines[len(lines)-1]), " / ") + " — size/used/avail)"
+	}
+	log.Printf("Online ext4 resize complete: %s", summary)
+	return true, summary
+}
+
 func main() {
 	log.SetPrefix("[mlt-guestd] ")
 	log.SetFlags(log.LstdFlags)
@@ -202,6 +227,16 @@ func main() {
 				if len(msg.Command) > 0 {
 					_ = launchDetachedCommand(arch, msg.Command, msg.Cwd, defaultUser)
 				}
+
+			case "resize_fs":
+				okVal, resMsg := resizeGuestRootFS()
+				ctrlMu.Lock()
+				_ = writeJSONFrame(fd, guestControlMsg{
+					Type:    "resize_fs_ack",
+					OK:      &okVal,
+					Message: resMsg,
+				})
+				ctrlMu.Unlock()
 
 			case "shutdown":
 				log.Printf("Received shutdown command from macOS host; syncing & powering off")

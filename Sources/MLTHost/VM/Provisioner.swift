@@ -212,6 +212,170 @@ public final class Provisioner {
         progress("Provisioning complete! Ready to boot \(config.distro.displayName) (ARM64 + x86_64).")
     }
 
+    // MARK: - Live / Offline Disk Resize (Preserves All Linux Data)
+
+    /// Returns the current logical capacity of `vm/disk.img` in GiB (0 if missing).
+    public static func currentDiskLogicalGB() -> Int {
+        var st = stat()
+        guard lstat(MLTPaths.vmDisk.path, &st) == 0, st.st_size > 0 else { return 0 }
+        let gib: Int64 = 1024 * 1024 * 1024
+        return Int((st.st_size + gib / 2) / gib)
+    }
+
+    /// Resizes `vm/disk.img` via `ftruncate` WITHOUT wiping existing data.
+    /// Caller MUST ensure the VM is completely stopped before calling, and when shrinking
+    /// MUST shrink the guest ext4 filesystem offline first via `shrinkDiskOffline(toGB:)`.
+    public static func resizeDiskFile(toGB: Int) throws {
+        guard toGB >= 16 && toGB <= 512 else {
+            throw ProvisionerError.vmBootstrapFailed("Disk size must be between 16 GB and 512 GB.")
+        }
+        let fd = open(MLTPaths.vmDisk.path, O_RDWR)
+        guard fd >= 0 else {
+            throw ProvisionerError.shellFailed("open(disk.img)", errno)
+        }
+        defer { close(fd) }
+        let bytes = off_t(toGB) * 1024 * 1024 * 1024
+        guard ftruncate(fd, bytes) == 0 else {
+            throw ProvisionerError.shellFailed("ftruncate(disk.img)", errno)
+        }
+        _ = fsync(fd)
+    }
+
+    /// Safely shrinks the guest ext4 filesystem offline (with `/dev/vda` unmounted) inside a
+    /// one-shot maintenance VM, verifies integrity with `e2fsck`, and ONLY THEN truncates `vm/disk.img`.
+    public static func shrinkDiskOffline(toGB: Int, progress: @escaping (String) -> Void) throws {
+        guard toGB >= 16 && toGB <= 512 else {
+            throw ProvisionerError.vmBootstrapFailed("Disk size must be between 16 GB and 512 GB.")
+        }
+        try MLTPaths.ensureDirectories()
+        let fm = FileManager.default
+        let imagesDir = MLTPaths.imagesDir
+        let stagingDir = MLTPaths.stagingDir
+
+        for file in ["DONE", "ERROR", "provision.sh"] {
+            try? fm.removeItem(at: stagingDir.appendingPathComponent(file))
+        }
+
+        // Reuse cached live bootstrap squashfs/kernel/initrd (downloads only if images/ cache was cleared)
+        let rawKernel = imagesDir.appendingPathComponent("ubuntu-26.04-vmlinuz-raw")
+        let ubuntuKernel = imagesDir.appendingPathComponent("ubuntu-26.04-vmlinux")
+        let ubuntuInitrd = imagesDir.appendingPathComponent("ubuntu-26.04-initrd.img")
+        let ubuntuSquashfs = imagesDir.appendingPathComponent("ubuntu-26.04-arm64.squashfs")
+
+        try downloadIfNeeded(url: ubuntuKernelURL, dest: rawKernel, label: "Ubuntu 26.04 maintenance kernel", progress: progress)
+        if !fm.fileExists(atPath: ubuntuKernel.path) {
+            try prepareKernelImage(from: rawKernel, to: ubuntuKernel)
+        }
+        try downloadIfNeeded(url: ubuntuInitrdURL, dest: ubuntuInitrd, label: "Ubuntu 26.04 maintenance initrd", progress: progress)
+        try downloadIfNeeded(url: ubuntuSquashfsURL, dest: ubuntuSquashfs, label: "Ubuntu 26.04 maintenance squashfs", progress: progress)
+
+        let script = """
+        #!/bin/bash
+        set -uo pipefail
+        exec >/dev/hvc0 2>&1
+
+        fail() {
+            echo "$1" | tee /mnt/ERROR
+            sync
+            poweroff -f || echo o > /proc/sysrq-trigger
+            exit 0
+        }
+
+        export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        modprobe ext4 2>/dev/null || true
+        modprobe virtio_blk 2>/dev/null || true
+
+        echo "[mlt-provision] Checking ext4 filesystem integrity before shrinking..."
+        rc=0
+        e2fsck -f -y /dev/vda || rc=$?
+        if [ "$rc" -gt 2 ]; then
+            fail "e2fsck failed with exit code $rc before shrink; disk was not modified."
+        fi
+
+        BLOCK_SIZE="$(dumpe2fs -h /dev/vda 2>/dev/null | awk '/^Block size:/{print $3}')"
+        [ -n "$BLOCK_SIZE" ] || BLOCK_SIZE=4096
+        TARGET_BYTES=$(( \(toGB) * 1024 * 1024 * 1024 ))
+        TARGET_BLOCKS=$(( TARGET_BYTES / BLOCK_SIZE ))
+
+        MIN_BLOCKS="$(resize2fs -P /dev/vda 2>/dev/null | awk -F: '/minimum size/{gsub(/[^0-9]/,"",$2); print $2}')"
+        if [ -z "$MIN_BLOCKS" ]; then
+            fail "Could not determine minimum ext4 filesystem size; disk was not modified."
+        fi
+
+        # Require at least 1 GB headroom above minimum ext4 size for safe shrinking
+        SAFE_MIN_BLOCKS=$(( MIN_BLOCKS + (1024 * 1024 * 1024 / BLOCK_SIZE) ))
+        if [ "$TARGET_BLOCKS" -lt "$SAFE_MIN_BLOCKS" ]; then
+            MIN_GB=$(( (SAFE_MIN_BLOCKS * BLOCK_SIZE + 1073741823) / 1073741824 ))
+            fail "Cannot shrink disk to \(toGB) GB: existing Linux files require at least ${MIN_GB} GB (including 1 GB safety margin)."
+        fi
+
+        echo "[mlt-provision] Shrinking ext4 filesystem offline to \(toGB) GB (${TARGET_BLOCKS} blocks)..."
+        if ! resize2fs /dev/vda "${TARGET_BLOCKS}"; then
+            fail "resize2fs failed while shrinking to \(toGB) GB; host disk image was not truncated."
+        fi
+
+        echo "[mlt-provision] Verifying resized ext4 filesystem..."
+        rc=0
+        e2fsck -f -p /dev/vda || rc=$?
+        if [ "$rc" -gt 2 ]; then
+            fail "Post-shrink e2fsck reported error code $rc; host disk image was not truncated."
+        fi
+
+        sync
+        echo "OK" > /mnt/DONE
+        sync
+        echo "[mlt-provision] Offline ext4 shrink succeeded! Powering off maintenance VM."
+        poweroff -f || echo o > /proc/sysrq-trigger
+        """
+
+        let scriptURL = stagingDir.appendingPathComponent("provision.sh")
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        chmod(scriptURL.path, 0o755)
+
+        progress("Booting offline maintenance VM to shrink ext4 to \(toGB) GB...")
+        try runProvisioningVM(
+            kernelURL: ubuntuKernel,
+            initrdURL: ubuntuInitrd,
+            targetDiskURL: MLTPaths.vmDisk,
+            squashfsURL: ubuntuSquashfs,
+            stagingDirURL: stagingDir,
+            progress: progress
+        )
+
+        defer {
+            for f in ["provision.sh", "DONE", "ERROR"] {
+                try? fm.removeItem(at: stagingDir.appendingPathComponent(f))
+            }
+        }
+
+        let errorFile = stagingDir.appendingPathComponent("ERROR")
+        if fm.fileExists(atPath: errorFile.path) {
+            let errText = (try? String(contentsOf: errorFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Offline shrink failed"
+            throw ProvisionerError.vmBootstrapFailed(errText)
+        }
+        let doneFile = stagingDir.appendingPathComponent("DONE")
+        guard fm.fileExists(atPath: doneFile.path) else {
+            throw ProvisionerError.vmBootstrapFailed("Maintenance VM exited without confirming shrink completion. Disk image was not truncated.")
+        }
+
+        // Guest ext4 is now verified strictly within `toGB` GiB — truncate host disk image safely!
+        progress("Truncating macOS sparse disk image to \(toGB) GB...")
+        try resizeDiskFile(toGB: toGB)
+    }
+
+    public static func updateProvisionMarkerDiskSize(toGB: Int) {
+        guard let data = try? Data(contentsOf: MLTPaths.vmProvisionMarker),
+              var marker = try? JSONDecoder().decode(MLTProvisionMarker.self, from: data) else {
+            return
+        }
+        marker.diskSizeGB = toGB
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted]
+        if let out = try? enc.encode(marker) {
+            try? out.write(to: MLTPaths.vmProvisionMarker, options: .atomic)
+        }
+    }
+
     // MARK: - Helpers
 
     private static func resolveUbuntuLinuxModulesDeb() throws -> (String, String) {

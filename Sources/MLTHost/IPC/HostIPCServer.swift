@@ -15,6 +15,7 @@ public protocol HostIPCDelegate: AnyObject {
     func openSettingsWindow()
     func deleteAllLinuxData() throws -> String
     func resetAndReinstallLinuxSync(distro: MLTDistro?, diskSizeGB: Int?) throws -> String
+    func resizeLinuxDiskSync(toGB: Int) throws -> String
 }
 
 /// Exposes local user-only Unix sockets for the `mlt` CLI:
@@ -218,6 +219,17 @@ public final class HostIPCServer: @unchecked Sendable {
         case "reset_linux":
             do {
                 let msg = try delegate.resetAndReinstallLinuxSync(distro: req.distro, diskSizeGB: req.diskSizeGB)
+                return MLTControlResponse(ok: true, message: msg, status: delegate.currentStatusSnapshot())
+            } catch {
+                return MLTControlResponse(ok: false, message: error.localizedDescription)
+            }
+
+        case "resize_disk":
+            guard let targetGB = req.diskSizeGB else {
+                return MLTControlResponse(ok: false, message: "Missing diskSizeGB")
+            }
+            do {
+                let msg = try delegate.resizeLinuxDiskSync(toGB: targetGB)
                 return MLTControlResponse(ok: true, message: msg, status: delegate.currentStatusSnapshot())
             } catch {
                 return MLTControlResponse(ok: false, message: error.localizedDescription)

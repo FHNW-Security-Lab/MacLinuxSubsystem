@@ -24,6 +24,11 @@ public protocol SettingsWindowDelegate: AnyObject {
         progress: @escaping (String) -> Void,
         completion: @escaping (Result<String, Error>) -> Void
     )
+    func settingsDidRequestResizeDisk(
+        toGB: Int,
+        progress: @escaping (String) -> Void,
+        completion: @escaping (Result<String, Error>) -> Void
+    )
     func settingsWindowDidOpen()
     func settingsWindowDidClose()
 }
@@ -40,6 +45,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var itermInstalled: Bool = ITermIntegration.isITermInstalled()
     @Published public var macOSDefaultSameFolderActive: Bool? = ITermIntegration.isMacOSDefaultProfileSameFolderEnabled()
     @Published public var storageStats: MLTStorageStats = MLTStorageStats.collect()
+    @Published public var resizeTargetGB: Int
     @Published public var resetDistro: MLTDistro
     @Published public var resetDiskSizeGB: Int
     @Published public var maintenanceBusy: Bool = false
@@ -53,7 +59,20 @@ public final class SettingsViewModel: ObservableObject {
         self.discoveredApps = apps
         self.resetDistro = config.distro
         self.resetDiskSizeGB = config.diskSizeGB
-        self.storageStats = status.storage ?? MLTStorageStats.collect()
+        let stats = status.storage ?? MLTStorageStats.collect()
+        self.storageStats = stats
+        let logicalGB = stats.diskLogicalBytes > 0
+            ? Int((stats.diskLogicalBytes + (1024 * 1024 * 1024) / 2) / (1024 * 1024 * 1024))
+            : config.diskSizeGB
+        self.resizeTargetGB = max(16, min(512, logicalGB))
+    }
+
+    public var currentDiskCapacityGB: Int {
+        if storageStats.diskLogicalBytes > 0 {
+            let gib: UInt64 = 1024 * 1024 * 1024
+            return max(1, Int((storageStats.diskLogicalBytes + gib / 2) / gib))
+        }
+        return config.diskSizeGB
     }
 
     public func refreshFromDelegate() {
@@ -69,11 +88,55 @@ public final class SettingsViewModel: ObservableObject {
         if !maintenanceBusy {
             self.resetDistro = newCfg.distro
             self.resetDiskSizeGB = newCfg.diskSizeGB
+            self.resizeTargetGB = max(16, min(512, currentDiskCapacityGB))
         }
     }
 
     public func refreshStorageStats() {
         self.storageStats = MLTStorageStats.collect()
+    }
+
+    public func confirmAndResizeDisk() {
+        guard !maintenanceBusy, storageStats.isProvisioned else { return }
+        let currentGB = currentDiskCapacityGB
+        let targetGB = max(16, min(512, resizeTargetGB))
+        guard targetGB != currentGB else { return }
+
+        let isShrink = targetGB < currentGB
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = isShrink
+            ? "Shrink Linux Disk to \(targetGB) GB? (Requires Reboot)"
+            : "Expand Linux Disk to \(targetGB) GB? (Requires Reboot)"
+        let extra = isShrink
+            ? "\n\nShrinking runs an offline ext4 filesystem check and shrinks /dev/vda before truncating the sparse image. If your Linux files require more space, it aborts safely without modifying the disk."
+            : "\n\nBecause the disk is APFS sparse, expanding it only raises the maximum capacity — macOS will not consume extra disk space until files are written inside Linux."
+        alert.informativeText = "Changing the Linux virtual disk from \(currentGB) GB to \(targetGB) GB requires rebooting the Linux VM.\n\nIf you click OK, MacLinuxSubsystem will stop the VM, resize the disk image, reboot Linux, and automatically adjust the guest ext4 filesystem. Active Linux terminals and GUI windows will be closed during the reboot; all your Linux files are preserved.\(extra)"
+        alert.addButton(withTitle: "OK — Reboot & Resize")
+        alert.addButton(withTitle: "Cancel")
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        maintenanceBusy = true
+        maintenanceProgress = "Stopping Linux VM to resize disk (\(currentGB) GB → \(targetGB) GB)..."
+        delegate?.settingsDidRequestResizeDisk(
+            toGB: targetGB,
+            progress: { [weak self] msg in
+                self?.maintenanceProgress = msg
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                self.maintenanceBusy = false
+                self.maintenanceProgress = ""
+                self.refreshFromDelegate()
+                switch result {
+                case .success(let msg):
+                    self.showBanner(msg)
+                case .failure(let err):
+                    self.showBanner("Disk resize failed: \(err.localizedDescription)")
+                }
+            }
+        )
     }
 
     public func confirmAndResetLinux() {
@@ -811,6 +874,32 @@ private struct StorageResetSettingsTab: View {
                                     .font(.callout.bold().monospacedDigit())
                             }
                         }
+
+                        if vm.storageStats.isProvisioned {
+                            Divider()
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Change Virtual Disk Size (Preserves Data — Reboots VM)")
+                                    .font(.callout.weight(.semibold))
+                                HStack(spacing: 12) {
+                                    Stepper("\(vm.resizeTargetGB) GB (APFS sparse)", value: $vm.resizeTargetGB, in: 16...512, step: 8)
+                                        .disabled(vm.maintenanceBusy)
+                                    Spacer()
+                                    Button {
+                                        vm.confirmAndResizeDisk()
+                                    } label: {
+                                        Label("Apply Size & Reboot…", systemImage: "arrow.left.and.right.circle")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(vm.maintenanceBusy || vm.resizeTargetGB == vm.currentDiskCapacityGB)
+                                }
+                                Text("Resizes both the macOS sparse disk image and the guest Linux ext4 filesystem automatically after rebooting the VM.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+
+                        Divider()
 
                         HStack(spacing: 10) {
                             Button {
