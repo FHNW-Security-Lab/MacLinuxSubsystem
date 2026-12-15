@@ -13,6 +13,8 @@ public protocol HostIPCDelegate: AnyObject {
     func syncDesktopAppsNow()
     func setPowerMode(_ mode: MLTPowerMode) throws
     func openSettingsWindow()
+    func deleteAllLinuxData() throws -> String
+    func resetAndReinstallLinuxSync(distro: MLTDistro?, diskSizeGB: Int?) throws -> String
 }
 
 /// Exposes local user-only Unix sockets for the `mlt` CLI:
@@ -204,6 +206,22 @@ public final class HostIPCServer: @unchecked Sendable {
         case "open_settings":
             delegate.openSettingsWindow()
             return MLTControlResponse(ok: true, message: "Opened MacLinuxSubsystem Settings")
+
+        case "delete_all_data":
+            do {
+                let msg = try delegate.deleteAllLinuxData()
+                return MLTControlResponse(ok: true, message: msg, status: delegate.currentStatusSnapshot())
+            } catch {
+                return MLTControlResponse(ok: false, message: error.localizedDescription)
+            }
+
+        case "reset_linux":
+            do {
+                let msg = try delegate.resetAndReinstallLinuxSync(distro: req.distro, diskSizeGB: req.diskSizeGB)
+                return MLTControlResponse(ok: true, message: msg, status: delegate.currentStatusSnapshot())
+            } catch {
+                return MLTControlResponse(ok: false, message: error.localizedDescription)
+            }
 
         case "launch_app":
             guard let desktopID = req.desktopID else {

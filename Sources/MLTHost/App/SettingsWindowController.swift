@@ -17,6 +17,13 @@ public protocol SettingsWindowDelegate: AnyObject {
     func settingsDidRequestVMStop()
     func settingsDidRequestOpenTerminal(arch: MLTArch)
     func settingsDidRequestInstallITermProfiles() -> String
+    func settingsDidRequestDeleteAllData(completion: @escaping (Result<String, Error>) -> Void)
+    func settingsDidRequestResetLinux(
+        distro: MLTDistro,
+        diskSizeGB: Int,
+        progress: @escaping (String) -> Void,
+        completion: @escaping (Result<String, Error>) -> Void
+    )
     func settingsWindowDidOpen()
     func settingsWindowDidClose()
 }
@@ -32,6 +39,11 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var bannerMessage: String?
     @Published public var itermInstalled: Bool = ITermIntegration.isITermInstalled()
     @Published public var macOSDefaultSameFolderActive: Bool? = ITermIntegration.isMacOSDefaultProfileSameFolderEnabled()
+    @Published public var storageStats: MLTStorageStats = MLTStorageStats.collect()
+    @Published public var resetDistro: MLTDistro
+    @Published public var resetDiskSizeGB: Int
+    @Published public var maintenanceBusy: Bool = false
+    @Published public var maintenanceProgress: String = ""
 
     public weak var delegate: SettingsWindowDelegate?
 
@@ -39,15 +51,99 @@ public final class SettingsViewModel: ObservableObject {
         self.config = config
         self.status = status
         self.discoveredApps = apps
+        self.resetDistro = config.distro
+        self.resetDiskSizeGB = config.diskSizeGB
+        self.storageStats = status.storage ?? MLTStorageStats.collect()
     }
 
     public func refreshFromDelegate() {
         guard let d = delegate else { return }
-        self.config = d.settingsConfig()
-        self.status = d.settingsSnapshot()
+        let newCfg = d.settingsConfig()
+        let newStatus = d.settingsSnapshot()
+        self.config = newCfg
+        self.status = newStatus
         self.discoveredApps = d.settingsDiscoveredApps()
         self.itermInstalled = ITermIntegration.isITermInstalled()
         self.macOSDefaultSameFolderActive = ITermIntegration.isMacOSDefaultProfileSameFolderEnabled()
+        self.storageStats = newStatus.storage ?? MLTStorageStats.collect()
+        if !maintenanceBusy {
+            self.resetDistro = newCfg.distro
+            self.resetDiskSizeGB = newCfg.diskSizeGB
+        }
+    }
+
+    public func refreshStorageStats() {
+        self.storageStats = MLTStorageStats.collect()
+    }
+
+    public func confirmAndResetLinux() {
+        guard !maintenanceBusy else { return }
+        let isFreshInstall = !storageStats.isProvisioned
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = isFreshInstall
+            ? "Install Clean \(resetDistro.displayName)?"
+            : "Reset & Reinstall Clean Linux?"
+        alert.informativeText = isFreshInstall
+            ? "This will download and provision a clean \(resetDistro.displayName) (ARM64 + x86_64) Linux environment with a \(resetDiskSizeGB) GB sparse virtual disk.\n\nYour macOS files are never modified."
+            : "This will stop the Linux VM, wipe the existing Linux disk (all installed Linux packages and files inside Linux), unlink Linux GUI apps, and install a brand-new clean \(resetDistro.displayName) (\(resetDiskSizeGB) GB sparse disk).\n\nYour macOS files (mounted at /mnt/mac) are never deleted."
+        alert.addButton(withTitle: isFreshInstall ? "Install Clean Linux" : "Reset & Reinstall")
+        alert.addButton(withTitle: "Cancel")
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        maintenanceBusy = true
+        maintenanceProgress = "Preparing clean \(resetDistro.displayName) install..."
+        delegate?.settingsDidRequestResetLinux(
+            distro: resetDistro,
+            diskSizeGB: resetDiskSizeGB,
+            progress: { [weak self] msg in
+                self?.maintenanceProgress = msg
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                self.maintenanceBusy = false
+                self.maintenanceProgress = ""
+                self.refreshFromDelegate()
+                switch result {
+                case .success(let msg):
+                    self.showBanner(msg)
+                case .failure(let err):
+                    self.showBanner("Reset failed: \(err.localizedDescription)")
+                }
+            }
+        )
+    }
+
+    public func confirmAndDeleteAllData() {
+        guard !maintenanceBusy else { return }
+        let totalText = MLTStorageStats.formatBytes(storageStats.totalBytes)
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "Delete All Linux Data?"
+        alert.informativeText = "This will stop the Linux VM and permanently delete all Linux data (\(totalText)):\n\n• Linux virtual disk (disk.img) & all files inside Linux\n• Kernel, initrd, and saved VM states\n• Cached Ubuntu/Debian install images\n• Linked Linux GUI apps in /Applications/Linux Apps\n\nYour macOS files in your home folder are never touched. You can reinstall Linux anytime from this tab."
+        alert.addButton(withTitle: "Delete All Data")
+        alert.addButton(withTitle: "Cancel")
+        if let firstBtn = alert.buttons.first {
+            firstBtn.hasDestructiveAction = true
+        }
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        maintenanceBusy = true
+        maintenanceProgress = "Stopping VM and removing all Linux disks & data..."
+        delegate?.settingsDidRequestDeleteAllData { [weak self] result in
+            guard let self else { return }
+            self.maintenanceBusy = false
+            self.maintenanceProgress = ""
+            self.refreshFromDelegate()
+            switch result {
+            case .success(let msg):
+                self.showBanner(msg)
+            case .failure(let err):
+                self.showBanner("Delete failed: \(err.localizedDescription)")
+            }
+        }
     }
 
     public var filteredApps: [MLTDesktopApp] {
@@ -148,11 +244,17 @@ private struct MLTSettingsRootView: View {
                     }
                     .tag(2)
 
-                GeneralVMSettingsTab(vm: vm)
+                StorageResetSettingsTab(vm: vm)
                     .tabItem {
-                        Label("General & VM", systemImage: "cpu")
+                        Label("Storage & Reset", systemImage: "internaldrive")
                     }
                     .tag(3)
+
+                GeneralVMSettingsTab(vm: vm)
+                    .tabItem {
+                        Label("VM & Network", systemImage: "network")
+                    }
+                    .tag(4)
             }
             .padding(16)
 
@@ -169,7 +271,7 @@ private struct MLTSettingsRootView: View {
                 .background(Color(nsColor: .controlBackgroundColor))
             }
         }
-        .frame(minWidth: 640, minHeight: 520)
+        .frame(minWidth: 700, minHeight: 540)
     }
 }
 
@@ -632,7 +734,193 @@ private struct PowerSettingsTab: View {
     }
 }
 
-// MARK: - Tab 3: General, VM Resources, Keyboard & iTerm2
+// MARK: - Tab 4: Storage, Disk Usage, Clean Reset & Delete All Data
+
+private struct StorageResetSettingsTab: View {
+    @ObservedObject var vm: SettingsViewModel
+
+    private var usageFraction: Double {
+        let cap = Double(vm.storageStats.diskLogicalBytes)
+        guard cap > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(vm.storageStats.diskAllocatedBytes) / cap))
+    }
+
+    private var usagePercentText: String {
+        guard vm.storageStats.diskLogicalBytes > 0 else { return "0%" }
+        return String(format: "%.1f%%", usageFraction * 100.0)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                GroupBox("Linux Disk Space (APFS Sparse)") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if vm.storageStats.isProvisioned {
+                            HStack {
+                                Text("\(MLTStorageStats.formatBytes(vm.storageStats.diskAllocatedBytes)) used on macOS")
+                                    .font(.headline)
+                                Spacer()
+                                Text("Virtual Capacity: \(MLTStorageStats.formatBytes(vm.storageStats.diskLogicalBytes)) (\(usagePercentText))")
+                                    .font(.callout)
+                                    .foregroundColor(.secondary)
+                            }
+                            ProgressView(value: usageFraction)
+                                .progressViewStyle(.linear)
+                            Text("The Linux disk is an APFS sparse ext4 image — macOS only allocates disk blocks actually written inside Linux (up to the virtual capacity).")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        } else {
+                            HStack(spacing: 8) {
+                                Image(systemName: "externaldrive.badge.xmark")
+                                    .foregroundColor(.orange)
+                                Text("No Linux disk is currently installed.")
+                                    .font(.headline)
+                            }
+                            Text("Click \"Install Clean Linux…\" below to provision a fresh Ubuntu 26.04 LTS or Debian 13 disk.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+
+                        Divider()
+
+                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                            GridRow {
+                                Text("Linux Virtual Disk (vm/disk.img):")
+                                    .foregroundColor(.secondary)
+                                Text(vm.storageStats.isProvisioned
+                                    ? "\(MLTStorageStats.formatBytes(vm.storageStats.diskAllocatedBytes)) actual / \(MLTStorageStats.formatBytes(vm.storageStats.diskLogicalBytes)) max"
+                                    : "Not provisioned")
+                                    .font(.callout.monospacedDigit())
+                            }
+                            GridRow {
+                                Text("VM Files (disk + kernel + initrd + state):")
+                                    .foregroundColor(.secondary)
+                                Text(MLTStorageStats.formatBytes(vm.storageStats.vmDirBytes))
+                                    .font(.callout.monospacedDigit())
+                            }
+                            GridRow {
+                                Text("Cached Distro Images (images/):")
+                                    .foregroundColor(.secondary)
+                                Text(MLTStorageStats.formatBytes(vm.storageStats.imagesCacheBytes))
+                                    .font(.callout.monospacedDigit())
+                            }
+                            GridRow {
+                                Text("Total MacLinuxSubsystem Storage:")
+                                    .font(.callout.bold())
+                                Text(MLTStorageStats.formatBytes(vm.storageStats.totalBytes))
+                                    .font(.callout.bold().monospacedDigit())
+                            }
+                        }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                vm.refreshStorageStats()
+                                vm.showBanner("Refreshed Linux disk usage.")
+                            } label: {
+                                Label("Refresh Usage", systemImage: "arrow.clockwise")
+                            }
+                            .disabled(vm.maintenanceBusy)
+
+                            Button {
+                                try? MLTPaths.ensureDirectories()
+                                NSWorkspace.shared.open(MLTPaths.appSupportDir)
+                            } label: {
+                                Label("Reveal Storage Folder", systemImage: "folder")
+                            }
+                        }
+                    }
+                    .padding(8)
+                }
+
+                if vm.maintenanceBusy {
+                    GroupBox("Operation in Progress") {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                                .controlSize(.small)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(vm.maintenanceProgress.isEmpty ? "Working..." : vm.maintenanceProgress)
+                                    .font(.callout.weight(.medium))
+                                Text("Please keep MacLinuxSubsystem running until this completes.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(8)
+                    }
+                }
+
+                GroupBox("Reset & Reinstall Clean Linux") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Wipes the existing Linux virtual disk and installs a brand-new clean ARM64 + x86_64 Linux system. Your macOS files (mounted at /mnt/mac) are never affected.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        HStack {
+                            Text("Linux Distribution:")
+                                .frame(width: 175, alignment: .leading)
+                            Picker("", selection: $vm.resetDistro) {
+                                ForEach(MLTDistro.allCases, id: \.rawValue) { d in
+                                    Text(d.displayName).tag(d)
+                                }
+                            }
+                            .labelsHidden()
+                            .disabled(vm.maintenanceBusy)
+                        }
+
+                        HStack {
+                            Text("Virtual Disk Capacity:")
+                                .frame(width: 175, alignment: .leading)
+                            Stepper("\(vm.resetDiskSizeGB) GB (APFS sparse)", value: $vm.resetDiskSizeGB, in: 16...512, step: 16)
+                                .disabled(vm.maintenanceBusy)
+                        }
+
+                        HStack {
+                            Spacer()
+                            Button {
+                                vm.confirmAndResetLinux()
+                            } label: {
+                                Label(
+                                    vm.storageStats.isProvisioned ? "Reset & Reinstall Clean Linux…" : "Install Clean Linux…",
+                                    systemImage: "arrow.counterclockwise.circle"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(vm.maintenanceBusy)
+                        }
+                    }
+                    .padding(8)
+                }
+
+                GroupBox("Delete All Linux Data") {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Remove all Linux disks, saved VM states, cached distro images, and linked Linux GUI apps.")
+                                .font(.callout.weight(.medium))
+                            Text("Frees up \(MLTStorageStats.formatBytes(vm.storageStats.totalBytes)) on macOS. Your macOS files in ~/ are never deleted.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            vm.confirmAndDeleteAllData()
+                        } label: {
+                            Label("Delete All Data…", systemImage: "trash")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                        .disabled(vm.maintenanceBusy)
+                    }
+                    .padding(8)
+                }
+            }
+            .padding(.top, 4)
+        }
+    }
+}
+
+// MARK: - Tab 5: VM Controls, VPN Networking, Architecture & Resources
 
 private struct GeneralVMSettingsTab: View {
     @ObservedObject var vm: SettingsViewModel
@@ -654,7 +942,7 @@ private struct GeneralVMSettingsTab: View {
                             vm.delegate?.settingsDidRequestVMStart()
                             vm.showBanner("Starting / resuming Linux VM...")
                         }
-                        .disabled(vm.status.vmState == .running || vm.status.vmState == .starting)
+                        .disabled(vm.status.vmState == .running || vm.status.vmState == .starting || vm.status.vmState == .provisioning || vm.status.vmState == .notProvisioned)
 
                         Button("Pause") {
                             vm.delegate?.settingsDidRequestVMPause()
@@ -666,9 +954,53 @@ private struct GeneralVMSettingsTab: View {
                             vm.delegate?.settingsDidRequestVMStop()
                             vm.showBanner("Stopping VM...")
                         }
-                        .disabled(vm.status.vmState == .stopped || vm.status.vmState == .notProvisioned)
+                        .disabled(vm.status.vmState == .stopped || vm.status.vmState == .notProvisioned || vm.status.vmState == .provisioning)
                     }
                     .padding(6)
+                }
+
+                GroupBox("Network & VPN") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Route Linux network through macOS Host / VPN (Recommended)")
+                                    .font(.body.weight(.semibold))
+                                Text("Routes Linux DNS (via macOS native resolver / split-DNS) and outbound TCP through macOS host sockets over Virtio-VSOCK with automatic VPN MTU clamping — works seamlessly with Cisco AnyConnect, GlobalProtect, WireGuard, OpenVPN, Tailscale, and corporate firewalls.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { vm.config.vpnHostNetworking },
+                                set: { enabled in
+                                    vm.config.vpnHostNetworking = enabled
+                                    vm.saveConfig(banner: enabled
+                                        ? "Host/VPN networking enabled (applied live to Linux)."
+                                        : "Direct vmnet networking enabled (applied live to Linux).")
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                        }
+
+                        Divider()
+
+                        HStack(spacing: 8) {
+                            let vpnOn = vm.status.vpnActive ?? false
+                            Label(
+                                vm.status.networkSummary ?? "Detecting macOS network...",
+                                systemImage: vpnOn ? "lock.shield.fill" : "network"
+                            )
+                            .font(.caption)
+                            .foregroundColor(vpnOn ? .green : .secondary)
+                            Spacer()
+                            Text(vm.config.vpnHostNetworking ? "Mode: Host/VPN Tunnel" : "Mode: Direct vmnet")
+                                .font(.caption.bold())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(8)
                 }
 
                 GroupBox("Architecture, Keyboard & Resources") {
@@ -738,7 +1070,7 @@ private struct GeneralVMSettingsTab: View {
                     .padding(6)
                 }
 
-                Text("Note: Switch between Ubuntu 26.04 LTS and Debian 13 anytime via `mls init --distro debian-13 --force` (or `--distro ubuntu-26.04 --force`). macOS Terminal.app is never modified, and iTerm2 always keeps native macOS as your default profile.")
+                Text("Note: You can switch between Ubuntu 26.04 LTS and Debian 13 or resize the virtual disk directly in the Storage & Reset tab. macOS Terminal.app is never modified, and iTerm2 always keeps native macOS as your default profile.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -782,8 +1114,8 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
                 let win = NSWindow(contentViewController: hosting)
                 win.title = "MacLinuxSubsystem Settings"
                 win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-                win.setContentSize(NSSize(width: 680, height: 580))
-                win.minSize = NSSize(width: 640, height: 520)
+                win.setContentSize(NSSize(width: 720, height: 610))
+                win.minSize = NSSize(width: 680, height: 540)
                 win.isReleasedWhenClosed = false
                 win.delegate = self
                 win.center()

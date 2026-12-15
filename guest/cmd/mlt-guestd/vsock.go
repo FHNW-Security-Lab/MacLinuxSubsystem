@@ -16,9 +16,11 @@ const (
 	vmAddrCIDAny  = 0xFFFFFFFF
 	vmAddrCIDHost = 2
 
-	portControl = 5000
-	portPTY     = 5001
-	portWayland = 5002
+	portControl   = 5000
+	portPTY       = 5001
+	portWayland   = 5002
+	portDNS       = 5003
+	portTCPTunnel = 5004
 
 	maxFrameSize = 64 * 1024 * 1024
 )

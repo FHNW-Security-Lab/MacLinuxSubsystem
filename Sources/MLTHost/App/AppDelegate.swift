@@ -9,6 +9,8 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
 {
     private var config: MLTConfig
     private let configLock = NSLock()
+    private let maintenanceLock = NSLock()
+    private var maintenanceInProgress = false
 
     private let vmManager: VMManager
     private let powerManager: PowerManager
@@ -167,6 +169,7 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
 
     public func currentStatusSnapshot() -> MLTStatusSnapshot {
         let cfg = currentConfig()
+        let netSnap = vmManager.networkProxy.snapshot()
         return MLTStatusSnapshot(
             vmState: vmManager.state,
             distro: cfg.distro,
@@ -185,7 +188,11 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
             syncedAppsCount: appBundleSync.currentApps().count,
             linkedAppsCount: cfg.linkedApps.count,
             hostPID: getpid(),
-            lastError: vmManager.lastError
+            lastError: vmManager.lastError,
+            storage: MLTStorageStats.collect(),
+            vpnHostNetworking: cfg.vpnHostNetworking,
+            vpnActive: netSnap.vpnActive,
+            networkSummary: netSnap.summary
         )
     }
 
@@ -250,6 +257,13 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
             ITermIntegration.applySameFolderTabSetting(enabled)
         case "ctrl-t-tab", "ctrlt":
             cfg.ctrlTOpensNewTab = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
+        case "vpn-network", "vpn-tunnel", "host-network":
+            cfg.vpnHostNetworking = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
+        case "disk-gb", "disk":
+            guard let gb = Int(value), gb >= 16, gb <= 512 else {
+                throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected 16..512 (GB)"])
+            }
+            cfg.diskSizeGB = gb
         default:
             throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Unknown config key: \(key)"])
         }
@@ -366,6 +380,141 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
             }
             self.settingsWindow?.showWindow()
         }
+    }
+
+    // MARK: - Delete All Data & Clean Linux Reset
+
+    private func beginMaintenance() throws {
+        let ok: Bool = maintenanceLock.withLock {
+            if maintenanceInProgress { return false }
+            maintenanceInProgress = true
+            return true
+        }
+        guard ok else {
+            throw NSError(domain: "mlt", code: 16, userInfo: [NSLocalizedDescriptionKey: "A Linux storage or reset operation is already in progress."])
+        }
+    }
+
+    private func endMaintenance() {
+        maintenanceLock.withLock {
+            maintenanceInProgress = false
+        }
+    }
+
+    public func deleteAllLinuxData() throws -> String {
+        try beginMaintenance()
+        defer { endMaintenance() }
+
+        MLTLogger.shared.log("Deleting all Linux disks, cached images, saved states, and linked GUI apps...")
+        vmManager.stopSync(reason: "delete all Linux data", timeoutSeconds: 10)
+
+        let fm = FileManager.default
+        let targets: [URL] = [
+            MLTPaths.vmDir,
+            MLTPaths.imagesDir,
+            MLTPaths.stagingDir,
+            MLTPaths.consoleLogFile
+        ]
+        for url in targets {
+            if fm.fileExists(atPath: url.path) {
+                try? fm.removeItem(at: url)
+            }
+        }
+        try? MLTPaths.ensureDirectories()
+
+        // Unlink all Linux GUI apps & clear discovered apps
+        var cfg = currentConfig()
+        cfg.linkedApps = []
+        try? cfg.save()
+        configLock.withLock { self.config = cfg }
+        appBundleSync.sync(apps: [], linkedKeys: [])
+
+        vmManager.refreshProvisionedState()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
+            self.settingsWindow?.refresh()
+        }
+        MLTLogger.shared.log("All Linux data disks, images, and linked GUI apps deleted.")
+        return "Deleted all Linux data disks, cached images, and linked GUI apps."
+    }
+
+    public func resetAndReinstallLinuxAsync(
+        distro: MLTDistro?,
+        diskSizeGB: Int?,
+        progress: @escaping (String) -> Void,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        do {
+            try beginMaintenance()
+        } catch {
+            completion(.failure(error))
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            defer { self.endMaintenance() }
+
+            var cfg = self.currentConfig()
+            if let distro { cfg.distro = distro }
+            if let diskSizeGB { cfg.diskSizeGB = max(16, min(512, diskSizeGB)) }
+            cfg.linkedApps = []
+            try? cfg.save()
+            self.configLock.withLock { self.config = cfg }
+            self.vmManager.updateConfig(cfg)
+
+            progress("Stopping Linux VM...")
+            self.vmManager.stopSync(reason: "reset & clean reinstall Linux", timeoutSeconds: 10)
+            self.vmManager.setProvisioningState(true)
+
+            progress("Removing old Linux disk & linked GUI apps...")
+            let fm = FileManager.default
+            for url in [MLTPaths.vmDir, MLTPaths.stagingDir, MLTPaths.consoleLogFile] {
+                if fm.fileExists(atPath: url.path) {
+                    try? fm.removeItem(at: url)
+                }
+            }
+            try? MLTPaths.ensureDirectories()
+            self.appBundleSync.sync(apps: [], linkedKeys: [])
+
+            do {
+                try Provisioner.provision(config: cfg, force: true) { msg in
+                    MLTLogger.shared.log("[reset] \(msg)")
+                    progress(msg)
+                }
+                self.vmManager.setProvisioningState(false)
+                if ITermIntegration.isITermInstalled() {
+                    ITermIntegration.applySameFolderTabSetting(cfg.itermOpenTabInSameFolder)
+                }
+                DispatchQueue.main.async {
+                    self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
+                    self.settingsWindow?.refresh()
+                }
+                let doneMsg = "Reinstalled clean \(cfg.distro.displayName) (\(cfg.diskSizeGB) GB sparse disk)."
+                MLTLogger.shared.log(doneMsg)
+                completion(.success(doneMsg))
+            } catch {
+                self.vmManager.setProvisioningState(false)
+                DispatchQueue.main.async {
+                    self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
+                    self.settingsWindow?.refresh()
+                }
+                MLTLogger.shared.log("Reset/reinstall failed: \(error.localizedDescription)", level: "ERROR")
+                completion(.failure(error))
+            }
+        }
+    }
+
+    public func resetAndReinstallLinuxSync(distro: MLTDistro?, diskSizeGB: Int?) throws -> String {
+        let sem = DispatchSemaphore(value: 0)
+        var out: Result<String, Error> = .failure(NSError(domain: "mlt", code: 1, userInfo: [NSLocalizedDescriptionKey: "Reset cancelled"]))
+        resetAndReinstallLinuxAsync(distro: distro, diskSizeGB: diskSizeGB, progress: { _ in }) { res in
+            out = res
+            sem.signal()
+        }
+        sem.wait()
+        return try out.get()
     }
 
     // MARK: - StatusBarActionsDelegate
@@ -507,6 +656,36 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
 
     public func settingsDidRequestOpenTerminal(arch: MLTArch) {
         didSelectOpenTerminal(arch: arch)
+    }
+
+    public func settingsDidRequestDeleteAllData(completion: @escaping (Result<String, Error>) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            do {
+                let msg = try self.deleteAllLinuxData()
+                DispatchQueue.main.async { completion(.success(msg)) }
+            } catch {
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
+    }
+
+    public func settingsDidRequestResetLinux(
+        distro: MLTDistro,
+        diskSizeGB: Int,
+        progress: @escaping (String) -> Void,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        resetAndReinstallLinuxAsync(
+            distro: distro,
+            diskSizeGB: diskSizeGB,
+            progress: { msg in
+                DispatchQueue.main.async { progress(msg) }
+            },
+            completion: { res in
+                DispatchQueue.main.async { completion(res) }
+            }
+        )
     }
 
     public func settingsWindowDidOpen() {

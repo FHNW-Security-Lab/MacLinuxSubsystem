@@ -118,6 +118,11 @@ public struct MLTConfig: Codable, Equatable, Sendable {
     /// (Cmd+T always opens a new Linux tab natively via our Linux Dynamic Profiles.)
     public var ctrlTOpensNewTab: Bool = true
 
+    /// When enabled, routes Linux DNS (via macOS native resolver / split-DNS) and outbound TCP
+    /// through macOS host sockets over Virtio-VSOCK + clamps guest MTU to match active VPN tunnels,
+    /// ensuring Cisco AnyConnect, GlobalProtect, WireGuard, OpenVPN, Tailscale, and corporate VPNs work seamlessly.
+    public var vpnHostNetworking: Bool = true
+
     /// Explicit opt-in allowlist of Linux GUI apps to link into `/Applications/Linux Apps/`.
     /// Format: `"<arch>:<desktop-id>"`, e.g. `"arm64:galculator.desktop"`.
     /// Empty by default — NO Linux GUI apps are linked unless explicitly added by the user!
@@ -153,6 +158,7 @@ public struct MLTConfig: Codable, Equatable, Sendable {
         linkX86TerminalApp = try c.decodeIfPresent(Bool.self, forKey: .linkX86TerminalApp) ?? d.linkX86TerminalApp
         itermOpenTabInSameFolder = try c.decodeIfPresent(Bool.self, forKey: .itermOpenTabInSameFolder) ?? d.itermOpenTabInSameFolder
         ctrlTOpensNewTab = try c.decodeIfPresent(Bool.self, forKey: .ctrlTOpensNewTab) ?? d.ctrlTOpensNewTab
+        vpnHostNetworking = try c.decodeIfPresent(Bool.self, forKey: .vpnHostNetworking) ?? d.vpnHostNetworking
         linkedApps = try c.decodeIfPresent([String].self, forKey: .linkedApps) ?? []
     }
 

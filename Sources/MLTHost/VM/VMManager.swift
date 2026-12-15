@@ -32,6 +32,7 @@ public protocol VMManagerDelegate: AnyObject {
 /// Rosetta for Linux share, VirtioFS home mount, Memory Ballooning, and pause/suspend/resume lifecycle.
 public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDelegate, @unchecked Sendable {
     public weak var delegate: VMManagerDelegate?
+    public let networkProxy = HostNetworkProxy()
 
     private let vmQueue = DispatchQueue(label: "dev.maclinuxterminal.vm-queue")
     private let stateLock = NSLock()
@@ -41,6 +42,8 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
     private var consoleLogHandle: FileHandle?
     private var consolePipe: Pipe?
     private var waylandListener: VZVirtioSocketListener?
+    private var dnsListener: VZVirtioSocketListener?
+    private var tcpTunnelListener: VZVirtioSocketListener?
     private var controlConnection: VZVirtioSocketConnection?
     private let controlWriteLock = NSLock()
 
@@ -52,6 +55,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
     private var _lastError: String?
 
     private var readyWaiters: [(Result<Void, Error>) -> Void] = []
+    private var stopWaiters: [(Result<Void, Error>) -> Void] = []
     private var isBootInProgress: Bool = false
 
     public var state: MLTVMState {
@@ -82,11 +86,34 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         } else {
             setState(.stopped)
         }
+        networkProxy.onNetworkChanged = { [weak self] _ in
+            guard let self else { return }
+            if self.state == .running && self.guestReady {
+                self.syncGuestNetwork()
+            }
+            DispatchQueue.main.async {
+                self.delegate?.vmManager(self, didChangeState: self.state)
+            }
+        }
+        networkProxy.startMonitoring()
     }
 
     public func updateConfig(_ newConfig: MLTConfig) {
-        stateLock.withLock {
+        let vpnChanged: Bool = stateLock.withLock {
+            let changed = self.config.vpnHostNetworking != newConfig.vpnHostNetworking
             self.config = newConfig
+            return changed
+        }
+        if vpnChanged && state == .running && guestReady {
+            syncGuestNetwork()
+        }
+    }
+
+    public func setProvisioningState(_ active: Bool) {
+        if active {
+            setState(.provisioning)
+        } else {
+            setState(Provisioner.isProvisioned() ? .stopped : .notProvisioned)
         }
     }
 
@@ -95,7 +122,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         let cur = state
         if provisioned && cur == .notProvisioned {
             setState(.stopped)
-        } else if !provisioned && cur == .stopped {
+        } else if !provisioned && (cur == .stopped || cur == .error) {
             setState(.notProvisioned)
         }
     }
@@ -230,12 +257,23 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         }
     }
 
-    private func setupWaylandVSOCKListener(on vm: VZVirtualMachine) {
+    private func setupVSOCKListeners(on vm: VZVirtualMachine) {
         guard let socketDevice = vm.socketDevices.first as? VZVirtioSocketDevice else { return }
-        let listener = VZVirtioSocketListener()
-        listener.delegate = self
-        self.waylandListener = listener
-        socketDevice.setSocketListener(listener, forPort: MLTVSOCKPort.wayland)
+
+        let wl = VZVirtioSocketListener()
+        wl.delegate = self
+        self.waylandListener = wl
+        socketDevice.setSocketListener(wl, forPort: MLTVSOCKPort.wayland)
+
+        let dns = VZVirtioSocketListener()
+        dns.delegate = self
+        self.dnsListener = dns
+        socketDevice.setSocketListener(dns, forPort: MLTVSOCKPort.dns)
+
+        let tcp = VZVirtioSocketListener()
+        tcp.delegate = self
+        self.tcpTunnelListener = tcp
+        socketDevice.setSocketListener(tcp, forPort: MLTVSOCKPort.tcpTunnel)
     }
 
     // MARK: - Lifecycle: Start / Wake / Pause / Suspend / Stop
@@ -247,6 +285,10 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
             guard let self else { return }
 
             let cur = self.state
+            if cur == .provisioning {
+                completion(.failure(VMManagerError.invalidState(.provisioning)))
+                return
+            }
             if cur == .notProvisioned {
                 if Provisioner.isProvisioned() {
                     self.setState(.stopped)
@@ -273,7 +315,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
                         self.setState(.running)
                         self.setBalloonTargetMemoryMB(self.config.memoryMB)
                         self.syncGuestClock()
-                        self.syncGuestDNS()
+                        self.syncGuestNetwork()
                         self.finishReadyWaiters(.success(()))
                         completion(.success(()))
                     case .failure(let err):
@@ -305,7 +347,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
                 newVM.delegate = self
                 self.vm = newVM
                 self.attachConsoleLogger()
-                self.setupWaylandVSOCKListener(on: newVM)
+                self.setupVSOCKListeners(on: newVM)
 
                 let savedStateURL = MLTPaths.vmSavedState
                 let hasSavedState = FileManager.default.fileExists(atPath: savedStateURL.path)
@@ -472,16 +514,41 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         }
     }
 
+    public func stopSync(reason: String, timeoutSeconds: TimeInterval = 10) {
+        let sem = DispatchSemaphore(value: 0)
+        gracefulStop(reason: reason) { _ in
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + timeoutSeconds)
+    }
+
+    private func finishStopWaiters(_ result: Result<Void, Error>) {
+        let waiters = stopWaiters
+        stopWaiters.removeAll()
+        for w in waiters {
+            w(result)
+        }
+    }
+
     private func gracefulStopInternal(reason: String, completion: ((Result<Void, Error>) -> Void)? = nil) {
         try? FileManager.default.removeItem(at: MLTPaths.vmSavedState)
         guard let vm = self.vm else {
-            self.setState(.stopped)
+            self.setState(Provisioner.isProvisioned() ? .stopped : .notProvisioned)
             completion?(.success(()))
+            self.finishStopWaiters(.success(()))
             return
         }
         let cur = self.state
         if cur == .stopped || cur == .notProvisioned {
             completion?(.success(()))
+            self.finishStopWaiters(.success(()))
+            return
+        }
+
+        if let completion {
+            stopWaiters.append(completion)
+        }
+        if cur == .stopping {
             return
         }
 
@@ -489,7 +556,10 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         self.setState(.stopping)
 
         let doStop = { [weak self] in
-            guard let self, let vm = self.vm else { return }
+            guard let self, let vm = self.vm else {
+                self?.finishStopWaiters(.success(()))
+                return
+            }
             // Ask guest daemon to sync & poweroff, plus send ACPI power button via requestStop
             self.sendControlMessage(MLTGuestControlMsg(type: "shutdown"))
             try? vm.requestStop()
@@ -500,8 +570,8 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
                 MLTLogger.shared.log("Guest did not stop within 6s, forcing stop", level: "WARN")
                 activeVM.stop { _ in
                     self.cleanupStoppedVM()
-                    self.setState(.stopped)
-                    completion?(.success(()))
+                    self.setState(Provisioner.isProvisioned() ? .stopped : .notProvisioned)
+                    self.finishStopWaiters(.success(()))
                 }
             }
         }
@@ -522,6 +592,8 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         consoleLogHandle = nil
         consolePipe = nil
         waylandListener = nil
+        dnsListener = nil
+        tcpTunnelListener = nil
         vm = nil
     }
 
@@ -557,13 +629,11 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
             case .success(let conn):
                 MLTLogger.shared.log("Connected to guest control VSOCK (port \(MLTVSOCKPort.control))")
                 self.controlConnection = conn
-                self.stateLock.withLock { self._guestReady = true }
                 self.startControlReadLoop(connection: conn)
                 self.syncGuestClock()
-                self.syncGuestDNS()
+                self.syncGuestNetwork()
                 self.sendControlMessage(MLTGuestControlMsg(type: "hello"))
                 self.sendControlMessage(MLTGuestControlMsg(type: "sync_apps"))
-                self.finishReadyWaiters(.success(()))
             case .failure:
                 if Date() < deadline && self.state == .running {
                     self.vmQueue.asyncAfter(deadline: .now() + 0.25) {
@@ -618,10 +688,14 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         switch msg.type {
         case "hello_ack":
             stateLock.withLock {
+                _guestReady = true
                 if let r = msg.rosettaActive { _rosettaGuestActive = r }
                 if let b = msg.x86Backend { _x86BackendActive = b }
             }
             MLTLogger.shared.log("Guest ready: x86_backend=\(msg.x86Backend ?? "?"), rosetta=\(msg.rosettaActive ?? false)")
+            vmQueue.async { [weak self] in
+                self?.finishReadyWaiters(.success(()))
+            }
         case "apps_list":
             if let apps = msg.apps {
                 MLTLogger.shared.log("Received \(apps.count) Linux desktop apps from guest")
@@ -656,24 +730,18 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         ))
     }
 
-    /// Mirrors macOS active DNS nameservers into Linux (ARM64 + x86_64) so corporate/university firewalls and VPNs work seamlessly.
-    public func syncGuestDNS() {
-        var servers: [String] = []
-        if let content = try? String(contentsOfFile: "/etc/resolv.conf", encoding: .utf8) {
-            for line in content.split(separator: "\n") {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("nameserver ") {
-                    let ip = trimmed.dropFirst("nameserver ".count).trimmingCharacters(in: .whitespaces)
-                    if !ip.isEmpty && !ip.hasPrefix("127.") && !ip.contains("%") && !servers.contains(ip) {
-                        servers.append(ip)
-                    }
-                }
-            }
-        }
-        for fallback in ["192.168.64.1", "1.1.1.1"] where !servers.contains(fallback) {
-            servers.append(fallback)
-        }
-        sendControlMessage(MLTGuestControlMsg(type: "set_dns", dnsServers: Array(servers.prefix(3))))
+    /// Pushes macOS active network/VPN state (DNS servers, search domains, VPN host-socket tunnel flag, and MTU)
+    /// into Linux (ARM64 + x86_64) so corporate/university firewalls and all macOS VPNs work seamlessly.
+    public func syncGuestNetwork() {
+        let snap = networkProxy.refreshNetworkState(notify: false)
+        let vpnHostNet = stateLock.withLock { self.config.vpnHostNetworking }
+        sendControlMessage(MLTGuestControlMsg(
+            type: "set_network",
+            dnsServers: Array(snap.dnsServers.prefix(4)),
+            dnsSearchDomains: Array(snap.searchDomains.prefix(6)),
+            vpnHostNetworking: vpnHostNet,
+            mtu: snap.optimalMTU
+        ))
     }
 
     public func requestAppsSync() {
@@ -726,10 +794,11 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
     public func guestDidStop(_ virtualMachine: VZVirtualMachine) {
         MLTLogger.shared.log("Guest stopped cleanly")
         cleanupStoppedVM()
-        setState(.stopped)
+        setState(Provisioner.isProvisioned() ? .stopped : .notProvisioned)
         if isBootInProgress {
             finishReadyWaiters(.failure(VMManagerError.notRunning))
         }
+        finishStopWaiters(.success(()))
     }
 
     public func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
@@ -739,18 +808,29 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         if isBootInProgress {
             finishReadyWaiters(.failure(error))
         }
+        finishStopWaiters(.success(()))
     }
 
-    // MARK: - VZVirtioSocketListenerDelegate (Wayland Port 5002)
+    // MARK: - VZVirtioSocketListenerDelegate (Wayland 5002, DNS 5003, TCP Tunnel 5004)
 
     public func listener(
         _ listener: VZVirtioSocketListener,
         shouldAcceptNewConnection connection: VZVirtioSocketConnection,
         from socketDevice: VZVirtioSocketDevice
     ) -> Bool {
-        guard connection.destinationPort == MLTVSOCKPort.wayland else { return false }
-        MLTLogger.shared.log("Accepted Wayland client VSOCK connection (src port \(connection.sourcePort))")
-        delegate?.vmManager(self, didAcceptWaylandConnection: connection)
-        return true
+        switch connection.destinationPort {
+        case MLTVSOCKPort.wayland:
+            MLTLogger.shared.log("Accepted Wayland client VSOCK connection (src port \(connection.sourcePort))")
+            delegate?.vmManager(self, didAcceptWaylandConnection: connection)
+            return true
+        case MLTVSOCKPort.dns:
+            networkProxy.handleDNSConnection(connection)
+            return true
+        case MLTVSOCKPort.tcpTunnel:
+            networkProxy.handleTCPTunnelConnection(connection)
+            return true
+        default:
+            return false
+        }
     }
 }

@@ -4,6 +4,87 @@ public enum MLTVSOCKPort {
     public static let control: UInt32 = 5000
     public static let pty: UInt32 = 5001
     public static let wayland: UInt32 = 5002
+    public static let dns: UInt32 = 5003
+    public static let tcpTunnel: UInt32 = 5004
+}
+
+public struct MLTStorageStats: Codable, Equatable, Sendable {
+    public var isProvisioned: Bool
+    public var diskLogicalBytes: UInt64
+    public var diskAllocatedBytes: UInt64
+    public var vmDirBytes: UInt64
+    public var imagesCacheBytes: UInt64
+    public var totalBytes: UInt64
+
+    public init(
+        isProvisioned: Bool = false,
+        diskLogicalBytes: UInt64 = 0,
+        diskAllocatedBytes: UInt64 = 0,
+        vmDirBytes: UInt64 = 0,
+        imagesCacheBytes: UInt64 = 0,
+        totalBytes: UInt64 = 0
+    ) {
+        self.isProvisioned = isProvisioned
+        self.diskLogicalBytes = diskLogicalBytes
+        self.diskAllocatedBytes = diskAllocatedBytes
+        self.vmDirBytes = vmDirBytes
+        self.imagesCacheBytes = imagesCacheBytes
+        self.totalBytes = totalBytes
+    }
+
+    public static func collect() -> MLTStorageStats {
+        let fm = FileManager.default
+        let provisioned = fm.fileExists(atPath: MLTPaths.vmDisk.path)
+            && fm.fileExists(atPath: MLTPaths.vmKernel.path)
+            && fm.fileExists(atPath: MLTPaths.vmInitrd.path)
+
+        var diskLogical: UInt64 = 0
+        var diskAlloc: UInt64 = 0
+        var st = stat()
+        if lstat(MLTPaths.vmDisk.path, &st) == 0 {
+            diskLogical = UInt64(max(0, st.st_size))
+            diskAlloc = UInt64(max(0, st.st_blocks)) * 512
+        }
+
+        let vmBytes = allocatedDirectorySize(MLTPaths.vmDir)
+        let imgBytes = allocatedDirectorySize(MLTPaths.imagesDir)
+        let totalBytes = allocatedDirectorySize(MLTPaths.appSupportDir)
+
+        return MLTStorageStats(
+            isProvisioned: provisioned,
+            diskLogicalBytes: diskLogical,
+            diskAllocatedBytes: diskAlloc,
+            vmDirBytes: vmBytes,
+            imagesCacheBytes: imgBytes,
+            totalBytes: totalBytes
+        )
+    }
+
+    private static func allocatedDirectorySize(_ dir: URL) -> UInt64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsPackageDescendants]
+        ) else {
+            return 0
+        }
+        var total: UInt64 = 0
+        for case let fileURL as URL in enumerator {
+            var st = stat()
+            if lstat(fileURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+                total &+= UInt64(max(0, st.st_blocks)) * 512
+            }
+        }
+        return total
+    }
+
+    public static func formatBytes(_ bytes: UInt64) -> String {
+        let f = ByteCountFormatter()
+        f.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
+        f.countStyle = .binary
+        return f.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))))
+    }
 }
 
 public enum MLTVMState: String, Codable, Sendable {
@@ -72,6 +153,10 @@ public struct MLTStatusSnapshot: Codable, Sendable {
     public var linkedAppsCount: Int
     public var hostPID: Int32
     public var lastError: String?
+    public var storage: MLTStorageStats?
+    public var vpnHostNetworking: Bool?
+    public var vpnActive: Bool?
+    public var networkSummary: String?
 
     public init(
         vmState: MLTVMState,
@@ -91,7 +176,11 @@ public struct MLTStatusSnapshot: Codable, Sendable {
         syncedAppsCount: Int,
         linkedAppsCount: Int,
         hostPID: Int32,
-        lastError: String? = nil
+        lastError: String? = nil,
+        storage: MLTStorageStats? = nil,
+        vpnHostNetworking: Bool? = nil,
+        vpnActive: Bool? = nil,
+        networkSummary: String? = nil
     ) {
         self.vmState = vmState
         self.distro = distro
@@ -111,6 +200,10 @@ public struct MLTStatusSnapshot: Codable, Sendable {
         self.linkedAppsCount = linkedAppsCount
         self.hostPID = hostPID
         self.lastError = lastError
+        self.storage = storage
+        self.vpnHostNetworking = vpnHostNetworking
+        self.vpnActive = vpnActive
+        self.networkSummary = networkSummary
     }
 }
 
@@ -124,6 +217,7 @@ public struct MLTControlRequest: Codable, Sendable {
     public var command: [String]?
     public var cwd: String?
     public var distro: MLTDistro?
+    public var diskSizeGB: Int?
     public var configKey: String?
     public var configValue: String?
 
@@ -135,6 +229,7 @@ public struct MLTControlRequest: Codable, Sendable {
         command: [String]? = nil,
         cwd: String? = nil,
         distro: MLTDistro? = nil,
+        diskSizeGB: Int? = nil,
         configKey: String? = nil,
         configValue: String? = nil
     ) {
@@ -145,6 +240,7 @@ public struct MLTControlRequest: Codable, Sendable {
         self.command = command
         self.cwd = cwd
         self.distro = distro
+        self.diskSizeGB = diskSizeGB
         self.configKey = configKey
         self.configValue = configValue
     }
@@ -232,6 +328,9 @@ public struct MLTGuestControlMsg: Codable, Sendable {
     public var unixTimeSec: Int64?
     public var unixTimeNsec: Int64?
     public var dnsServers: [String]?
+    public var dnsSearchDomains: [String]?
+    public var vpnHostNetworking: Bool?
+    public var mtu: Int?
     public var arch: MLTArch?
     public var desktopID: String?
     public var command: [String]?
@@ -247,6 +346,9 @@ public struct MLTGuestControlMsg: Codable, Sendable {
         unixTimeSec: Int64? = nil,
         unixTimeNsec: Int64? = nil,
         dnsServers: [String]? = nil,
+        dnsSearchDomains: [String]? = nil,
+        vpnHostNetworking: Bool? = nil,
+        mtu: Int? = nil,
         arch: MLTArch? = nil,
         desktopID: String? = nil,
         command: [String]? = nil,
@@ -261,6 +363,9 @@ public struct MLTGuestControlMsg: Codable, Sendable {
         self.unixTimeSec = unixTimeSec
         self.unixTimeNsec = unixTimeNsec
         self.dnsServers = dnsServers
+        self.dnsSearchDomains = dnsSearchDomains
+        self.vpnHostNetworking = vpnHostNetworking
+        self.mtu = mtu
         self.arch = arch
         self.desktopID = desktopID
         self.command = command

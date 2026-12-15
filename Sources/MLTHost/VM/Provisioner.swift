@@ -49,11 +49,11 @@ public final class Provisioner {
     public static func locateGuestBinary() -> URL? {
         let fm = FileManager.default
         let candidates: [URL] = [
-            MLTPaths.runtimeDir.appendingPathComponent("mlt-guestd"),
             Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/mlt-guestd"),
             MLTPaths.installedHostApp.appendingPathComponent("Contents/Resources/mlt-guestd"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("guest/bin/mlt-guestd")
+                .appendingPathComponent("guest/bin/mlt-guestd"),
+            MLTPaths.runtimeDir.appendingPathComponent("mlt-guestd")
         ]
         for url in candidates {
             if fm.isExecutableFile(atPath: url.path) {

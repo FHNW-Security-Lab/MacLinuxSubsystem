@@ -350,6 +350,22 @@ private func printStatus(_ s: MLTStatusSnapshot) {
         print("  Idle Timeouts:  pause after \(s.idlePauseTimeoutSeconds)s, no auto-stop (idle: \(s.idleSeconds)s)")
     }
     print("  Linux Apps:     \(s.linkedAppsCount) linked in \(MLTPaths.linuxAppsDir.path) (\(s.syncedAppsCount) installed)")
+    if let st = s.storage {
+        if st.isProvisioned {
+            let used = MLTStorageStats.formatBytes(st.diskAllocatedBytes)
+            let cap = MLTStorageStats.formatBytes(st.diskLogicalBytes)
+            let cache = MLTStorageStats.formatBytes(st.imagesCacheBytes)
+            let tot = MLTStorageStats.formatBytes(st.totalBytes)
+            print("  Linux Disk:     \(used) used on macOS / \(cap) sparse (Total: \(tot), Cache: \(cache))")
+        } else {
+            let tot = MLTStorageStats.formatBytes(st.totalBytes)
+            print("  Linux Disk:     Not provisioned (Total data: \(tot))")
+        }
+    }
+    if let netSummary = s.networkSummary {
+        let mode = (s.vpnHostNetworking ?? true) ? "Host/VPN Tunnel" : "Direct vmnet"
+        print("  Network / VPN:  \(mode) — \(netSummary)")
+    }
     if let err = s.lastError, !err.isEmpty {
         print("  Last Error:     \(err)")
     }
@@ -379,6 +395,9 @@ private func printUsage() {
       mls settings                       Open the native macOS Settings UI window
       mls config [show|set <key> <val>]  View or update configuration
       mls iterm install                  Install/refresh iTerm2 Dynamic Profiles
+      mls reset [--distro <id>] [--disk-gb <N>] --yes
+                                         Wipe Linux disk and reinstall a clean Linux environment
+      mls delete-data --yes              Stop VM and delete all Linux disks, cached images, and data
     """)
 }
 
@@ -726,6 +745,51 @@ case "iterm":
         exit(0)
     } catch {
         fputs("mlt: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+case "delete-data":
+    guard args.contains("--yes") else {
+        fputs("WARNING: This stops the Linux VM and deletes ALL Linux disks, cached images, saved states, and linked GUI apps.\n", stderr)
+        fputs("Re-run with `mls delete-data --yes` to confirm (or use Settings → Storage & Reset).\n", stderr)
+        exit(1)
+    }
+    do {
+        let resp = try sendControl(MLTControlRequest(action: "delete_all_data"))
+        print(resp.message ?? (resp.ok ? "Deleted all Linux data." : "Failed"))
+        exit(resp.ok ? 0 : 1)
+    } catch {
+        fputs("mls: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+case "reset":
+    guard args.contains("--yes") else {
+        fputs("WARNING: This wipes your Linux disk and reinstalls a clean Linux environment.\n", stderr)
+        fputs("Re-run with `mls reset [--distro ubuntu-26.04|debian-13] [--disk-gb 64] --yes` to confirm (or use Settings → Storage & Reset).\n", stderr)
+        exit(1)
+    }
+    var distro: MLTDistro?
+    var diskGB: Int?
+    var i = 1
+    while i < args.count {
+        if args[i] == "--distro", i + 1 < args.count {
+            distro = MLTDistro(rawValue: args[i + 1])
+            i += 2
+        } else if args[i] == "--disk-gb", i + 1 < args.count {
+            diskGB = Int(args[i + 1])
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    print("Resetting & reinstalling clean Linux (this may take 1–2 minutes)...")
+    do {
+        let resp = try sendControl(MLTControlRequest(action: "reset_linux", distro: distro, diskSizeGB: diskGB))
+        print(resp.message ?? (resp.ok ? "Reset complete." : "Reset failed"))
+        exit(resp.ok ? 0 : 1)
+    } catch {
+        fputs("mls: \(error.localizedDescription)\n", stderr)
         exit(1)
     }
 

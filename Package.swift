@@ -33,7 +33,8 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("CoreGraphics"),
-                .linkedFramework("UniformTypeIdentifiers")
+                .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("SystemConfiguration")
             ]
         ),
         .executableTarget(

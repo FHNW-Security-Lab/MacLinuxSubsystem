@@ -20,6 +20,10 @@ Native Apple Silicon macOS Linux subsystem powered by Apple's `Virtualization.fr
 - **Opt-In `/Applications/Linux Apps/*.app` Launchers (Default: None)** + Default Terminal Apps:
   - `/Applications/LTerm(Arm).app` and `/Applications/LTerm(x86_64).app` are enabled by default (toggleable in Settings).
   - Linux GUI apps are **opt-in** (default: none linked) — toggle individual apps in **Settings → Linux Apps**, the menu bar, or via `mls apps link <app>` / `mls apps unlink <app>`.
+- **macOS VPN & Corporate Firewall Ready**:
+  - Built-in **Host/VPN Networking** over Virtio-VSOCK (toggleable live in **Settings → VM & Network**): routes Linux DNS directly through macOS's native resolver (`mDNSResponder` / split-DNS / `/etc/hosts`) and outbound TCP through native macOS host sockets, with automatic VPN interface detection and MTU clamping — works seamlessly with Cisco AnyConnect, GlobalProtect, WireGuard, OpenVPN, Tailscale, and corporate firewalls.
+- **Storage Visibility, Clean Reset & Delete All Data**:
+  - **Settings → Storage & Reset** shows live APFS sparse Linux disk usage (`actual macOS space used / virtual capacity`), cached image size, total storage, plus 1-click **Reset & Reinstall Clean Linux** (choosing Ubuntu 26.04 LTS / Debian 13 and 16–512 GB sparse disk size) and **Delete All Linux Data** (also via `mls reset` and `mls delete-data`).
 - **macOS Power Saving (Live-Switchable Modes 1–3)**:
   - **Mode 1 (`balanced`, default)**: Auto-pauses (`vm.pause()`, **0% CPU**, ~30 ms wake) after 60 s AC / 30 s Battery / 15 s Low Power Mode, then suspends to disk / stops after 15 min AC / 5 min Battery to reclaim 100% of RAM.
   - **Mode 2 (`instant`)**: Auto-pauses to 0% CPU while keeping RAM warm for instant ~30 ms wake.
@@ -68,6 +72,11 @@ mlt power mode 1   # Balanced (Pause -> Suspend/Stop)
 mlt power mode 2   # Instant Pause (0% CPU, warm RAM)
 mlt power mode 3   # Aggressive Stop (shutdown after last window closes)
 
+# Storage, clean reset, and full data deletion
+mls status                         # includes Linux sparse disk usage & VPN status
+mls reset --distro ubuntu-26.04 --disk-gb 64 --yes
+mls delete-data --yes
+
 # Manual controls & status
 mlt status
 mlt power pause
@@ -86,6 +95,8 @@ mls config set x86-backend auto         # auto | rosetta | qemu
 mls config set keyboard auto            # auto (mirrors macOS layout) | de-us | us | de
 mls config set same-folder-tab true     # enables same-folder new tab in iTerm2 (Linux & native macOS)
 mls config set ctrl-t-tab true          # Ctrl+T opens new Linux tab in addition to Cmd+T
+mls config set vpn-network true         # route Linux DNS & TCP through macOS host sockets / VPN
+mls config set disk-gb 64               # virtual sparse disk capacity (16..512 GB, used on reset/init)
 mls config set ram 4096
 mls config set cpu 4
 mls config set idle-pause-battery 30

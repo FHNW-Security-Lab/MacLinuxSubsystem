@@ -14,11 +14,14 @@ import (
 )
 
 type guestControlMsg struct {
-	Type          string       `json:"type"`
-	UnixTimeSec   *int64       `json:"unixTimeSec,omitempty"`
-	UnixTimeNsec  *int64       `json:"unixTimeNsec,omitempty"`
-	DNSServers    []string     `json:"dnsServers,omitempty"`
-	Arch          string       `json:"arch,omitempty"`
+	Type              string       `json:"type"`
+	UnixTimeSec       *int64       `json:"unixTimeSec,omitempty"`
+	UnixTimeNsec      *int64       `json:"unixTimeNsec,omitempty"`
+	DNSServers        []string     `json:"dnsServers,omitempty"`
+	DNSSearchDomains  []string     `json:"dnsSearchDomains,omitempty"`
+	VPNHostNetworking *bool        `json:"vpnHostNetworking,omitempty"`
+	MTU               *int         `json:"mtu,omitempty"`
+	Arch              string       `json:"arch,omitempty"`
 	DesktopID     string       `json:"desktopID,omitempty"`
 	Command       []string     `json:"command,omitempty"`
 	Cwd           string       `json:"cwd,omitempty"`
@@ -87,9 +90,10 @@ func main() {
 	// Setup Rosetta / QEMU binfmt_misc and x86_64 rootfs bind mounts
 	x86Res := setupX86Environment(preferredX86, macHome)
 
-	// Start Wayland bridge (Zero X11!) & PTY server in background goroutines
+	// Start Wayland bridge (Zero X11!), PTY server, and Host/VPN network proxy services
 	go serveWaylandBridge(defaultUser)
 	go servePTYServer(defaultUser)
+	startVPNNetworkServices()
 
 	// Track active host control connection so desktop watcher can push app updates immediately
 	var ctrlMu sync.Mutex
@@ -163,6 +167,17 @@ func main() {
 				if len(msg.DNSServers) > 0 {
 					writeGuestResolvConf(msg.DNSServers)
 				}
+
+			case "set_network":
+				vpnNet := true
+				if msg.VPNHostNetworking != nil {
+					vpnNet = *msg.VPNHostNetworking
+				}
+				mtu := 1500
+				if msg.MTU != nil {
+					mtu = *msg.MTU
+				}
+				applyHostNetworkConfig(vpnNet, msg.DNSServers, msg.DNSSearchDomains, mtu)
 
 			case "sync_apps":
 				go pushApps()
