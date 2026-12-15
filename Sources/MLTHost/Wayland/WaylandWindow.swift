@@ -226,6 +226,7 @@ public final class WaylandNativeWindow: NSObject, NSWindowDelegate {
     public weak var delegate: WaylandWindowDelegate?
 
     private var isProgrammaticResize = false
+    private var isUserLiveResizing = false
     private var hasShown = false
 
     public init(surfaceID: UInt32, isPopup: Bool, initialSize: NSSize, parentWindow: NSWindow? = nil, popupOrigin: NSPoint? = nil) {
@@ -322,9 +323,22 @@ public final class WaylandNativeWindow: NSObject, NSWindowDelegate {
         if logicalSize.width > 0 && logicalSize.height > 0 {
             let cur = window.contentLayoutRect.size
             if abs(cur.width - logicalSize.width) > 1 || abs(cur.height - logicalSize.height) > 1 {
-                if !hasShown || isPopup {
+                if !hasShown || isPopup || !isUserLiveResizing {
                     isProgrammaticResize = true
-                    window.setContentSize(logicalSize)
+                    if !hasShown && !isPopup {
+                        window.setContentSize(logicalSize)
+                    } else {
+                        // Anchor top-left corner for popups and dynamic client resizes (e.g. Scientific Mode)
+                        let oldFrame = window.frame
+                        let newFrameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: logicalSize)).size
+                        let newFrame = NSRect(
+                            x: oldFrame.origin.x,
+                            y: oldFrame.maxY - newFrameSize.height,
+                            width: newFrameSize.width,
+                            height: newFrameSize.height
+                        )
+                        window.setFrame(newFrame, display: false)
+                    }
                     isProgrammaticResize = false
                 }
             }
@@ -336,6 +350,7 @@ public final class WaylandNativeWindow: NSObject, NSWindowDelegate {
             if isPopup {
                 window.orderFront(nil)
             } else {
+                window.center()
                 NSApp.activate(ignoringOtherApps: true)
                 window.makeKeyAndOrderFront(nil)
                 window.makeFirstResponder(surfaceView)
@@ -354,6 +369,17 @@ public final class WaylandNativeWindow: NSObject, NSWindowDelegate {
     }
 
     // MARK: - NSWindowDelegate
+
+    public func windowWillStartLiveResize(_ notification: Notification) {
+        isUserLiveResizing = true
+    }
+
+    public func windowDidEndLiveResize(_ notification: Notification) {
+        isUserLiveResizing = false
+        guard !isPopup else { return }
+        let sz = window.contentLayoutRect.size
+        delegate?.windowDidResize(surfaceID: surfaceID, width: Int32(sz.width.rounded()), height: Int32(sz.height.rounded()))
+    }
 
     public func windowDidResize(_ notification: Notification) {
         guard !isProgrammaticResize, !isPopup else { return }

@@ -158,8 +158,41 @@ private final class WaylandClientSession: WaylandWindowDelegate, @unchecked Send
         var anchorY: Int32 = 0
         var anchorW: Int32 = 0
         var anchorH: Int32 = 0
+        var anchor: UInt32 = 6   // bottom_left
+        var gravity: UInt32 = 8  // bottom_right
         var offsetX: Int32 = 0
         var offsetY: Int32 = 0
+
+        func resolvedOrigin() -> (Int32, Int32) {
+            var ax = anchorX
+            var ay = anchorY
+            switch anchor {
+            case 1: ax += anchorW / 2              // top
+            case 2: ax += anchorW / 2; ay += anchorH // bottom
+            case 3: ay += anchorH / 2              // left
+            case 4: ax += anchorW; ay += anchorH / 2 // right
+            case 5: break                          // top_left
+            case 6: ay += anchorH                  // bottom_left
+            case 7: ax += anchorW                  // top_right
+            case 8: ax += anchorW; ay += anchorH   // bottom_right
+            default: ax += anchorW / 2; ay += anchorH / 2 // none (center)
+            }
+
+            var rx = ax + offsetX
+            var ry = ay + offsetY
+            switch gravity {
+            case 1: rx -= width / 2; ry -= height  // top
+            case 2: rx -= width / 2                // bottom
+            case 3: rx -= width; ry -= height / 2  // left
+            case 4: ry -= height / 2               // right
+            case 5: rx -= width; ry -= height      // top_left
+            case 6: rx -= width                    // bottom_left
+            case 7: ry -= height                   // top_right
+            case 8: break                          // bottom_right
+            default: rx -= width / 2; ry -= height / 2 // none
+            }
+            return (rx, ry)
+        }
     }
 
     private final class SurfaceState {
@@ -180,9 +213,30 @@ private final class WaylandClientSession: WaylandWindowDelegate, @unchecked Send
         var countedAsOpenWindow: Bool = false
         var lastImage: CGImage?
         var lastLogicalSize: NSSize = .zero
+        var pendingWindowGeometry: CGRect?
+        var committedWindowGeometry: CGRect?
         var childSubsurfaceIDs: [UInt32] = []
         var isServerSideDecorated: Bool = true
         init(id: UInt32) { self.id = id }
+
+        /// Active xdg_surface window geometry in logical Wayland surface coordinates
+        /// (strips invisible GTK/Qt CSD drop-shadow margins so content aligns flush with NSWindow!).
+        var effectiveWindowGeometry: CGRect {
+            guard lastLogicalSize.width > 0 && lastLogicalSize.height > 0 else {
+                if let g = committedWindowGeometry, g.width > 0 && g.height > 0 {
+                    return g
+                }
+                return .zero
+            }
+            if let g = committedWindowGeometry, g.width > 0 && g.height > 0 {
+                let x = max(0, min(g.origin.x, lastLogicalSize.width - 1))
+                let y = max(0, min(g.origin.y, lastLogicalSize.height - 1))
+                let w = max(1, min(g.width, lastLogicalSize.width - x))
+                let h = max(1, min(g.height, lastLogicalSize.height - y))
+                return CGRect(x: x, y: y, width: w, height: h)
+            }
+            return CGRect(origin: .zero, size: lastLogicalSize)
+        }
     }
 
     private let connection: VZVirtioSocketConnection
@@ -649,6 +703,10 @@ private final class WaylandClientSession: WaylandWindowDelegate, @unchecked Send
                 if let x = r.readInt32(), let y = r.readInt32(), let w = r.readInt32(), let h = r.readInt32() {
                     pos.anchorX = x; pos.anchorY = y; pos.anchorW = w; pos.anchorH = h
                 }
+            case 3: // set_anchor
+                if let a = r.readUInt32() { pos.anchor = a }
+            case 4: // set_gravity
+                if let g = r.readUInt32() { pos.gravity = g }
             case 6: // set_offset
                 if let x = r.readInt32(), let y = r.readInt32() { pos.offsetX = x; pos.offsetY = y }
             default: break
@@ -678,8 +736,7 @@ private final class WaylandClientSession: WaylandWindowDelegate, @unchecked Send
                     surf.popupParentSurfaceID = parentSID
                 }
                 let pos = positioners[posID] ?? PositionerState()
-                let rx = pos.anchorX + pos.offsetX
-                let ry = pos.anchorY + pos.anchorH + pos.offsetY
+                let (rx, ry) = pos.resolvedOrigin()
                 surf.popupOrigin = NSPoint(x: CGFloat(rx), y: CGFloat(ry))
                 ensureNativeWindow(for: surf, isPopup: true, size: NSSize(width: CGFloat(pos.width), height: CGFloat(pos.height)))
                 // Send xdg_popup.configure + xdg_surface.configure
@@ -695,6 +752,17 @@ private final class WaylandClientSession: WaylandWindowDelegate, @unchecked Send
                     sendWire(sCfg.build())
                 }
                 surf.initialConfigureSent = true
+            case 3: // set_window_geometry(x, y, width, height)
+                if let x = r.readInt32(), let y = r.readInt32(), let w = r.readInt32(), let h = r.readInt32() {
+                    if w > 0 && h > 0 {
+                        surfaces[sid]?.pendingWindowGeometry = CGRect(
+                            x: CGFloat(x),
+                            y: CGFloat(y),
+                            width: CGFloat(w),
+                            height: CGFloat(h)
+                        )
+                    }
+                }
             default: break
             }
 
@@ -966,6 +1034,12 @@ private final class WaylandClientSession: WaylandWindowDelegate, @unchecked Send
             sendToplevelConfigure(surf: surf, width: 0, height: 0, activated: true)
         }
 
+        // Promote double-buffered xdg_surface window geometry on commit
+        if let pendingGeom = surf.pendingWindowGeometry {
+            surf.committedWindowGeometry = pendingGeom
+            surf.pendingWindowGeometry = nil
+        }
+
         if let bufID = surf.pendingBufferID {
             surf.committedBufferID = bufID
             surf.pendingBufferID = nil
@@ -983,15 +1057,13 @@ private final class WaylandClientSession: WaylandWindowDelegate, @unchecked Send
             sendWire(rel.build())
         }
 
-        // Render this surface (or if it's a subsurface, re-composite its parent window!)
+        // Render this surface (cropped to xdg_surface window_geometry so CSD shadow borders are stripped cleanly!)
         if let win = surf.nativeWindow {
-            let subs = collectSubsurfaces(for: surf)
-            win.present(image: surf.lastImage, logicalSize: surf.lastLogicalSize, subsurfaces: subs)
+            presentSurface(surf, on: win)
         } else if let sub = subsurfaces.values.first(where: { $0.surfaceID == surf.id }),
                   let parent = surfaces[sub.parentSurfaceID],
                   let pWin = parent.nativeWindow {
-            let subs = collectSubsurfaces(for: parent)
-            pWin.present(image: parent.lastImage, logicalSize: parent.lastLogicalSize, subsurfaces: subs)
+            presentSurface(parent, on: pWin)
         }
 
         // Fire pending frame callbacks cleanly (~16ms pacing when client requests continuous animation)
@@ -1011,7 +1083,31 @@ private final class WaylandClientSession: WaylandWindowDelegate, @unchecked Send
         }
     }
 
-    private func collectSubsurfaces(for parent: SurfaceState) -> [SubsurfaceRenderItem] {
+    private func presentSurface(_ surf: SurfaceState, on win: WaylandNativeWindow) {
+        let geom = surf.effectiveWindowGeometry
+        let displaySize = (geom.width > 0 && geom.height > 0) ? geom.size : surf.lastLogicalSize
+        var displayImage = surf.lastImage
+
+        if let rawImg = surf.lastImage,
+           surf.lastLogicalSize.width > 0,
+           surf.lastLogicalSize.height > 0,
+           (geom.origin.x > 0 || geom.origin.y > 0 || abs(geom.width - surf.lastLogicalSize.width) > 0.5 || abs(geom.height - surf.lastLogicalSize.height) > 0.5) {
+            let scaleX = CGFloat(rawImg.width) / surf.lastLogicalSize.width
+            let scaleY = CGFloat(rawImg.height) / surf.lastLogicalSize.height
+            let pxX = max(0, min(Int((geom.origin.x * scaleX).rounded()), rawImg.width - 1))
+            let pxY = max(0, min(Int((geom.origin.y * scaleY).rounded()), rawImg.height - 1))
+            let pxW = max(1, min(Int((geom.width * scaleX).rounded()), rawImg.width - pxX))
+            let pxH = max(1, min(Int((geom.height * scaleY).rounded()), rawImg.height - pxY))
+            if let cropped = rawImg.cropping(to: CGRect(x: pxX, y: pxY, width: pxW, height: pxH)) {
+                displayImage = cropped
+            }
+        }
+
+        let subs = collectSubsurfaces(for: surf, originOffset: geom.origin)
+        win.present(image: displayImage, logicalSize: displaySize, subsurfaces: subs)
+    }
+
+    private func collectSubsurfaces(for parent: SurfaceState, originOffset: CGPoint = .zero) -> [SubsurfaceRenderItem] {
         var items: [SubsurfaceRenderItem] = []
         for subID in parent.childSubsurfaceIDs {
             guard let sub = subsurfaces[subID],
@@ -1019,8 +1115,8 @@ private final class WaylandClientSession: WaylandWindowDelegate, @unchecked Send
                   let img = child.lastImage else { continue }
             items.append(SubsurfaceRenderItem(
                 image: img,
-                x: CGFloat(sub.x),
-                y: CGFloat(sub.y),
+                x: CGFloat(sub.x) - originOffset.x,
+                y: CGFloat(sub.y) - originOffset.y,
                 width: child.lastLogicalSize.width,
                 height: child.lastLogicalSize.height
             ))
@@ -1132,10 +1228,11 @@ private final class WaylandClientSession: WaylandWindowDelegate, @unchecked Send
             sendModifiers(flags: NSEvent.modifierFlags)
             // Push macOS clipboard updates into Wayland when window focuses!
             syncMacPasteboardToWaylandIfChanged()
+            let geom = surf.effectiveWindowGeometry
             sendToplevelConfigure(
                 surf: surf,
-                width: Int32(surf.lastLogicalSize.width),
-                height: Int32(surf.lastLogicalSize.height),
+                width: Int32(geom.width.rounded()),
+                height: Int32(geom.height.rounded()),
                 activated: true
             )
         } else if focusedSurfaceID == surfaceID {
@@ -1147,23 +1244,27 @@ private final class WaylandClientSession: WaylandWindowDelegate, @unchecked Send
                 leave.putUInt32(surfaceID)
                 sendWire(leave.build())
             }
+            let geom = surf.effectiveWindowGeometry
             sendToplevelConfigure(
                 surf: surf,
-                width: Int32(surf.lastLogicalSize.width),
-                height: Int32(surf.lastLogicalSize.height),
+                width: Int32(geom.width.rounded()),
+                height: Int32(geom.height.rounded()),
                 activated: false
             )
         }
     }
 
     func windowPointerEnter(surfaceID: UInt32, x: Double, y: Double) {
+        let off = surfaces[surfaceID]?.effectiveWindowGeometry.origin ?? .zero
+        let wx = x + Double(off.x)
+        let wy = y + Double(off.y)
         let serial = nextSerial()
         for pid in pointerIDs {
             var enter = WLMessageBuilder(objectID: pid, opcode: 0)
             enter.putUInt32(serial)
             enter.putUInt32(surfaceID)
-            enter.putFixed(x)
-            enter.putFixed(y)
+            enter.putFixed(wx)
+            enter.putFixed(wy)
             sendWire(enter.build())
             sendWire(WLMessageBuilder(objectID: pid, opcode: 5).build()) // frame
         }
@@ -1181,12 +1282,15 @@ private final class WaylandClientSession: WaylandWindowDelegate, @unchecked Send
     }
 
     func windowPointerMotion(surfaceID: UInt32, x: Double, y: Double) {
+        let off = surfaces[surfaceID]?.effectiveWindowGeometry.origin ?? .zero
+        let wx = x + Double(off.x)
+        let wy = y + Double(off.y)
         let t = nowMs()
         for pid in pointerIDs {
             var mot = WLMessageBuilder(objectID: pid, opcode: 2)
             mot.putUInt32(t)
-            mot.putFixed(x)
-            mot.putFixed(y)
+            mot.putFixed(wx)
+            mot.putFixed(wy)
             sendWire(mot.build())
             sendWire(WLMessageBuilder(objectID: pid, opcode: 5).build())
         }
