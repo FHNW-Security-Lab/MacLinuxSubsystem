@@ -31,6 +31,8 @@ Native Apple Silicon macOS Linux subsystem powered by Apple's `Virtualization.fr
   - Built-in **Host/VPN Networking** over Virtio-VSOCK (toggleable live in **Settings → VM & Network**): routes Linux DNS directly through macOS's native resolver (`mDNSResponder` / split-DNS / `/etc/hosts`) and outbound TCP through native macOS host sockets, with automatic VPN interface detection and MTU clamping — works seamlessly with Cisco AnyConnect, GlobalProtect, WireGuard, OpenVPN, Tailscale, and corporate firewalls.
 - **Storage Visibility, Live/Offline Disk Resize, Clean Reset & Delete All Data**:
   - **Settings → Storage & Reset** shows live APFS sparse Linux disk usage (`actual macOS space used / virtual capacity`), cached image size, total storage, **Change Virtual Disk Size** (`16–512 GB` — prompts for reboot and automatically resizes both the sparse disk image and the guest `ext4` filesystem while preserving all data), plus 1-click **Reset & Reinstall Clean Linux** and **Delete All Linux Data** (also via `mls resize-disk`, `mls reset`, and `mls delete-data`).
+- **Start at macOS Login (Optional)**:
+  - Toggle **Start MacLinuxSubsystem automatically at macOS login** in **Settings → VM & Network → Startup & Login**, directly in the **Menu Bar Tray Icon (`Start at macOS Login`)**, or via `mls config set launch-at-login true|false`. Installs a user LaunchAgent (`--background`) while keeping the Linux VM stopped (0% CPU, 0 MB RAM) until you open a terminal or Linux app.
 - **macOS Power Saving (Live-Switchable Modes 1–3)**:
   - **Mode 1 (`balanced`, default)**: Auto-pauses (`vm.pause()`, **0% CPU**, ~30 ms wake) after 60 s AC / 30 s Battery / 15 s Low Power Mode, then suspends to disk / stops after 15 min AC / 5 min Battery to reclaim 100% of RAM.
   - **Mode 2 (`instant`)**: Auto-pauses to 0% CPU while keeping RAM warm for instant ~30 ms wake.
@@ -51,33 +53,46 @@ This builds and ad-hoc signs `/Applications/MacLinuxSubsystem.app` with `com.app
 
 ```bash
 # Provision Ubuntu 26.04 LTS (ARM64 + x86_64) — or use --distro debian-13
-mlt init --distro ubuntu-26.04
+mls init --distro ubuntu-26.04
 
-# Open interactive terminals (or pick "LTerm(Arm)" / "LTerm(x86_64)" in iTerm2)
-mlt shell                  # native ARM64 Linux
-mlt shell --arch x86_64    # x86_64 Linux via Rosetta
+# Open interactive terminals (or launch LTerm(Arm).app / LTerm(x86_64).app)
+mls shell                  # native ARM64 Linux (default: zsh)
+mls shell --arch x86_64    # x86_64 Linux via Rosetta (default: zsh)
 
 # Run commands directly
-mlt run --arch arm64 -- uname -m     # aarch64
-mlt run --arch x86_64 -- uname -m    # x86_64
+mls run --arch arm64 -- uname -m     # aarch64
+mls run --arch x86_64 -- uname -m    # x86_64
 
 # Install & launch native Wayland GUI apps (zero X11!)
-mlt run -- sudo apt update && mlt run -- sudo apt install -y foot galculator
-mlt run --gui -- galculator
+mls run -- sudo apt update && mls run -- sudo apt install -y foot galculator
+mls run --gui -- galculator
 
 # Open native macOS Settings UI (or click "Settings…" in the menu bar)
-mlt settings
+mls settings
 
-# Opt-in: link only the apps you want into ~/Applications/Linux Apps/ (default: none)
-mlt apps list
-mlt apps link galculator
-mlt apps unlink galculator
-mlt apps unlink-all
+# Opt-in: link only the apps you want into /Applications/Linux Apps/ (default: none)
+mls apps list
+mls apps link galculator
+mls apps unlink galculator
+mls apps unlink-all
+
+# Share external USB devices into Linux (also 1-click in Menu Bar Tray Icon -> USB Devices)
+mls usb list
+mls usb attach 2109:8884
+mls usb detach 2109:8884
+
+# Configure live Host <-> Linux shared folders (/mnt/shared/<name> & ~/Shared/<name>)
+mls shares list
+mls shares add ~/Downloads --name Downloads
+mls shares remove Downloads
+
+# One-way Zsh & Oh-My-Zsh sync (macOS -> Linux, runs automatically on VM start/resume)
+mls zsh sync
 
 # Switch power-saving mode live (1, 2, or 3)
-mlt power mode 1   # Balanced (Pause -> Suspend/Stop)
-mlt power mode 2   # Instant Pause (0% CPU, warm RAM)
-mlt power mode 3   # Aggressive Stop (shutdown after last window closes)
+mls power mode 1   # Balanced (Pause -> Suspend/Stop)
+mls power mode 2   # Instant Pause (0% CPU, warm RAM)
+mls power mode 3   # Aggressive Stop (shutdown after last window closes)
 
 # Storage, disk resize (preserves data), clean reset, and full data deletion
 mls status                         # includes Linux sparse disk usage & VPN status
@@ -85,12 +100,10 @@ mls resize-disk 128 --yes          # reboots VM & resizes disk + guest ext4 file
 mls reset --distro ubuntu-26.04 --disk-gb 64 --yes
 mls delete-data --yes
 
-# Manual controls & status
-mlt status
-mlt power pause
-mlt power resume
-mlt power stop
-mlt apps list
+# Manual VM controls
+mls power pause
+mls power resume
+mls power stop
 ```
 
 ## Configuration
