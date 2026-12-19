@@ -19,9 +19,18 @@ let package = Package(
                 .swiftLanguageMode(.v5)
             ]
         ),
+        .target(
+            name: "CUSBBridge",
+            path: "Sources/CUSBBridge",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("IOKit"),
+                .linkedFramework("CoreFoundation")
+            ]
+        ),
         .executableTarget(
             name: "MLTHost",
-            dependencies: ["MLTShared"],
+            dependencies: ["MLTShared", "CUSBBridge"],
             path: "Sources/MLTHost",
             swiftSettings: [
                 .swiftLanguageMode(.v5)

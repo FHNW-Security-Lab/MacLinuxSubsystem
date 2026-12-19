@@ -21,6 +21,12 @@ type guestControlMsg struct {
 	DNSSearchDomains  []string     `json:"dnsSearchDomains,omitempty"`
 	VPNHostNetworking *bool        `json:"vpnHostNetworking,omitempty"`
 	MTU               *int         `json:"mtu,omitempty"`
+	USBDevID          *uint32      `json:"usbDevID,omitempty"`
+	USBSpeed          *int         `json:"usbSpeed,omitempty"`
+	USBPort           *int         `json:"usbPort,omitempty"`
+	ShareMacHome      *bool        `json:"shareMacHome,omitempty"`
+	DefaultShell      string       `json:"defaultShell,omitempty"`
+	SyncZsh           *bool        `json:"syncZsh,omitempty"`
 	Arch              string       `json:"arch,omitempty"`
 	DesktopID     string       `json:"desktopID,omitempty"`
 	Command       []string     `json:"command,omitempty"`
@@ -114,6 +120,8 @@ func main() {
 
 	// Setup Rosetta / QEMU binfmt_misc and x86_64 rootfs bind mounts
 	x86Res := setupX86Environment(preferredX86, macHome)
+	ensureSharedMountsAndSymlinks(defaultUser, true)
+	ensureZshProfileScript()
 
 	// Start Wayland bridge (Zero X11!), PTY server, and Host/VPN network proxy services
 	go serveWaylandBridge(defaultUser)
@@ -237,6 +245,71 @@ func main() {
 					Message: resMsg,
 				})
 				ctrlMu.Unlock()
+
+			case "set_shares":
+				shareHome := true
+				if msg.ShareMacHome != nil {
+					shareHome = *msg.ShareMacHome
+				}
+				ensureSharedMountsAndSymlinks(defaultUser, shareHome)
+
+			case "sync_zsh":
+				shellName := msg.DefaultShell
+				if shellName == "" {
+					shellName = "zsh"
+				}
+				syncFlag := true
+				if msg.SyncZsh != nil {
+					syncFlag = *msg.SyncZsh
+				}
+				go func(sh string, doSync bool) {
+					okVal, resMsg := applyZshConfigAndSync(defaultUser, sh, doSync)
+					ctrlMu.Lock()
+					if activeCtrlFD >= 0 {
+						_ = writeJSONFrame(activeCtrlFD, guestControlMsg{
+							Type:    "sync_zsh_ack",
+							OK:      &okVal,
+							Message: resMsg,
+						})
+					}
+					ctrlMu.Unlock()
+				}(shellName, syncFlag)
+
+			case "usb_attach":
+				var devID uint32
+				if msg.USBDevID != nil {
+					devID = *msg.USBDevID
+				}
+				speed := 3
+				if msg.USBSpeed != nil {
+					speed = *msg.USBSpeed
+				}
+				go func(id uint32, spd int) {
+					port, err := attachUSBDevice(id, spd)
+					okVal := (err == nil)
+					resMsg := "Attached USB device"
+					if err != nil {
+						resMsg = err.Error()
+					}
+					ctrlMu.Lock()
+					if activeCtrlFD >= 0 {
+						pCopy := port
+						idCopy := id
+						_ = writeJSONFrame(activeCtrlFD, guestControlMsg{
+							Type:     "usb_attach_ack",
+							USBDevID: &idCopy,
+							USBPort:  &pCopy,
+							OK:       &okVal,
+							Message:  resMsg,
+						})
+					}
+					ctrlMu.Unlock()
+				}(devID, speed)
+
+			case "usb_detach":
+				if msg.USBPort != nil {
+					_ = detachUSBPort(*msg.USBPort)
+				}
 
 			case "shutdown":
 				log.Printf("Received shutdown command from macOS host; syncing & powering off")

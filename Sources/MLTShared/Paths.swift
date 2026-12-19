@@ -39,6 +39,10 @@ public enum MLTPaths {
         appSupportDir.appendingPathComponent("runtime", isDirectory: true)
     }
 
+    public static var zshSyncDir: URL {
+        runtimeDir.appendingPathComponent("zsh-sync", isDirectory: true)
+    }
+
     public static var stagingDir: URL {
         appSupportDir.appendingPathComponent("staging", isDirectory: true)
     }

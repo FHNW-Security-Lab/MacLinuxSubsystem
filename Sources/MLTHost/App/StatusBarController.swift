@@ -7,6 +7,10 @@ public protocol StatusBarActionsDelegate: AnyObject {
     func desktopAppsForMenu() -> [MLTDesktopApp]
     func linkedAppKeysForMenu() -> Set<String>
     func isITermSameFolderTabEnabledForMenu() -> Bool
+    func usbDevicesForMenu() -> [MLTUSBDeviceInfo]
+    func didToggleUSBDevice(_ device: MLTUSBDeviceInfo)
+    func didSelectDetachAllUSBDevices()
+    func didSelectRefreshUSBDevices()
     func didSelectOpenSettings()
     func didSelectOpenTerminal(arch: MLTArch)
     func didSelectLaunchApp(_ app: MLTDesktopApp)
@@ -173,6 +177,45 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         appsRoot.submenu = appsMenu
         menu.addItem(appsRoot)
 
+        // USB Devices submenu — 1-click passthrough into Linux via Tray Icon!
+        let usbDevices = delegate.usbDevicesForMenu()
+        let attachedUSBCount = usbDevices.filter { $0.isAttached }.count
+        let usbMenu = NSMenu()
+        if usbDevices.isEmpty {
+            let empty = NSMenuItem(title: "No external USB devices detected", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            usbMenu.addItem(empty)
+        } else {
+            let hint = NSMenuItem(title: "Click a USB device to share into Linux / detach back to macOS:", action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            usbMenu.addItem(hint)
+            usbMenu.addItem(.separator())
+            for dev in usbDevices {
+                let suffix = dev.isAttached ? " — Shared (Linux)" : " (\(dev.vidPidString))"
+                let item = NSMenuItem(title: "\(dev.displayName)\(suffix)", action: #selector(toggleUSBItem(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = dev
+                item.state = dev.isAttached ? .on : .off
+                usbMenu.addItem(item)
+            }
+        }
+        usbMenu.addItem(.separator())
+        if attachedUSBCount > 0 {
+            let detachAll = NSMenuItem(title: "Detach All USB Devices", action: #selector(detachAllUSB), keyEquivalent: "")
+            detachAll.target = self
+            usbMenu.addItem(detachAll)
+        }
+        let refreshUSB = NSMenuItem(title: "Refresh USB Devices", action: #selector(refreshUSBDevices), keyEquivalent: "")
+        refreshUSB.target = self
+        usbMenu.addItem(refreshUSB)
+
+        let usbTitle = attachedUSBCount > 0
+            ? "USB Devices (\(attachedUSBCount) shared / \(usbDevices.count))"
+            : "USB Devices (\(usbDevices.count))"
+        let usbRoot = NSMenuItem(title: usbTitle, action: nil, keyEquivalent: "")
+        usbRoot.submenu = usbMenu
+        menu.addItem(usbRoot)
+
         menu.addItem(.separator())
 
         // Power Saving Mode Selector (Modes 1–3)
@@ -249,6 +292,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func unlinkAllApps() { delegate?.didSelectUnlinkAllApps() }
+
+    @objc private func toggleUSBItem(_ sender: NSMenuItem) {
+        if let dev = sender.representedObject as? MLTUSBDeviceInfo {
+            delegate?.didToggleUSBDevice(dev)
+        }
+    }
+
+    @objc private func detachAllUSB() { delegate?.didSelectDetachAllUSBDevices() }
+    @objc private func refreshUSBDevices() { delegate?.didSelectRefreshUSBDevices() }
 
     @objc private func selectPowerMode(_ sender: NSMenuItem) {
         if let mode = MLTPowerMode(rawValue: sender.tag) {

@@ -74,6 +74,40 @@ public enum MLTKeyboardLayout: String, Codable, CaseIterable, Sendable {
     case de
 }
 
+public struct MLTSharedFolder: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var hostPath: String
+    public var readOnly: Bool
+    public var enabled: Bool
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String,
+        hostPath: String,
+        readOnly: Bool = false,
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.hostPath = hostPath
+        self.readOnly = readOnly
+        self.enabled = enabled
+    }
+}
+
+public enum MLTDefaultShell: String, Codable, CaseIterable, Sendable {
+    case zsh = "zsh"
+    case bash = "bash"
+
+    public var displayName: String {
+        switch self {
+        case .zsh: return "Zsh (with macOS .zshrc & Oh-My-Zsh sync)"
+        case .bash: return "Bash"
+        }
+    }
+}
+
 public struct MLTConfig: Codable, Equatable, Sendable {
     public var distro: MLTDistro = .ubuntu2604
     public var cpuCount: Int = min(max(2, ProcessInfo.processInfo.processorCount / 2), 6)
@@ -123,6 +157,21 @@ public struct MLTConfig: Codable, Equatable, Sendable {
     /// ensuring Cisco AnyConnect, GlobalProtect, WireGuard, OpenVPN, Tailscale, and corporate VPNs work seamlessly.
     public var vpnHostNetworking: Bool = true
 
+    /// Share macOS home directory (`~`) into Linux at `/mnt/mac` (and `~/Mac`).
+    public var shareMacHome: Bool = true
+
+    /// Mount macOS home directory read-only inside Linux.
+    public var shareMacHomeReadOnly: Bool = false
+
+    /// Additional user-configured macOS folders mounted live inside Linux at `/mnt/shared/<name>` (and `~/Shared/<name>`).
+    public var sharedFolders: [MLTSharedFolder] = []
+
+    /// Default interactive login shell inside Linux (ARM64 + x86_64).
+    public var defaultShell: MLTDefaultShell = .zsh
+
+    /// One-way sync macOS `~/.zshrc` and `~/.oh-my-zsh` -> Linux on every VM start/resume.
+    public var syncZshFromMac: Bool = true
+
     /// Explicit opt-in allowlist of Linux GUI apps to link into `/Applications/Linux Apps/`.
     /// Format: `"<arch>:<desktop-id>"`, e.g. `"arm64:galculator.desktop"`.
     /// Empty by default — NO Linux GUI apps are linked unless explicitly added by the user!
@@ -159,6 +208,11 @@ public struct MLTConfig: Codable, Equatable, Sendable {
         itermOpenTabInSameFolder = try c.decodeIfPresent(Bool.self, forKey: .itermOpenTabInSameFolder) ?? d.itermOpenTabInSameFolder
         ctrlTOpensNewTab = try c.decodeIfPresent(Bool.self, forKey: .ctrlTOpensNewTab) ?? d.ctrlTOpensNewTab
         vpnHostNetworking = try c.decodeIfPresent(Bool.self, forKey: .vpnHostNetworking) ?? d.vpnHostNetworking
+        shareMacHome = try c.decodeIfPresent(Bool.self, forKey: .shareMacHome) ?? d.shareMacHome
+        shareMacHomeReadOnly = try c.decodeIfPresent(Bool.self, forKey: .shareMacHomeReadOnly) ?? d.shareMacHomeReadOnly
+        sharedFolders = try c.decodeIfPresent([MLTSharedFolder].self, forKey: .sharedFolders) ?? d.sharedFolders
+        defaultShell = try c.decodeIfPresent(MLTDefaultShell.self, forKey: .defaultShell) ?? d.defaultShell
+        syncZshFromMac = try c.decodeIfPresent(Bool.self, forKey: .syncZshFromMac) ?? d.syncZshFromMac
         linkedApps = try c.decodeIfPresent([String].self, forKey: .linkedApps) ?? []
     }
 

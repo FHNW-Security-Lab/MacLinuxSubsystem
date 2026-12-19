@@ -264,6 +264,17 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
                 throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected 16..512 (GB)"])
             }
             cfg.diskSizeGB = gb
+        case "zsh-sync", "sync-zsh":
+            cfg.syncZshFromMac = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
+        case "default-shell", "shell":
+            guard let sh = MLTDefaultShell(rawValue: value.lowercased()) else {
+                throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected zsh or bash"])
+            }
+            cfg.defaultShell = sh
+        case "share-mac-home":
+            cfg.shareMacHome = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
+        case "share-mac-home-ro":
+            cfg.shareMacHomeReadOnly = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
         default:
             throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Unknown config key: \(key)"])
         }
@@ -603,12 +614,113 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         return try out.get()
     }
 
+    public func listUSBDevices(refresh: Bool) -> [MLTUSBDeviceInfo] {
+        refresh ? vmManager.usbManager.refreshDevices(notify: false) : vmManager.usbManager.currentDevices()
+    }
+
+    public func attachUSBDeviceSync(locationID: UInt32) throws -> String {
+        let msg = try vmManager.attachUSBDeviceSync(locationID: locationID)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
+            self.settingsWindow?.refresh()
+        }
+        return msg
+    }
+
+    public func detachUSBDevice(locationID: UInt32) -> String {
+        let msg = vmManager.detachUSBDevice(locationID: locationID)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
+            self.settingsWindow?.refresh()
+        }
+        return msg
+    }
+
+    public func detachAllUSBDevices() -> String {
+        vmManager.detachAllUSBDevices()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
+            self.settingsWindow?.refresh()
+        }
+        return "Detached all USB devices from Linux"
+    }
+
+    public func syncZshNowSync() throws -> String {
+        let cfg = currentConfig()
+        guard cfg.syncZshFromMac else {
+            return "Zsh sync is disabled in Settings (enable it to sync ~/.zshrc & ~/.oh-my-zsh from macOS)."
+        }
+        let (_, summary) = vmManager.zshSyncManager.stageSnapshotFromMac(force: true)
+        if vmManager.state == .running || vmManager.state == .paused {
+            try vmManager.ensureRunningSync()
+            vmManager.syncGuestZsh(force: false)
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.settingsWindow?.refresh()
+        }
+        return summary
+    }
+
+    public func reloadSharedFoldersFromDisk() -> String {
+        let diskCfg = MLTConfig.load()
+        let updated: MLTConfig = configLock.withLock {
+            self.config.sharedFolders = diskCfg.sharedFolders
+            self.config.shareMacHome = diskCfg.shareMacHome
+            self.config.shareMacHomeReadOnly = diskCfg.shareMacHomeReadOnly
+            return self.config
+        }
+        vmManager.updateConfig(updated)
+        vmManager.updateDirectorySharesLive(for: updated)
+        DispatchQueue.main.async { [weak self] in
+            self?.settingsWindow?.refresh()
+        }
+        return "Reloaded \(updated.sharedFolders.filter { $0.enabled }.count) custom shared folder(s) live"
+    }
+
     // MARK: - StatusBarActionsDelegate
 
     public func statusSnapshotForMenu() -> MLTStatusSnapshot { currentStatusSnapshot() }
     public func desktopAppsForMenu() -> [MLTDesktopApp] { syncedDesktopApps() }
     public func linkedAppKeysForMenu() -> Set<String> { Set(currentConfig().linkedApps) }
     public func isITermSameFolderTabEnabledForMenu() -> Bool { currentConfig().itermOpenTabInSameFolder }
+    public func usbDevicesForMenu() -> [MLTUSBDeviceInfo] { vmManager.usbManager.refreshDevices(notify: false) }
+
+    public func didToggleUSBDevice(_ device: MLTUSBDeviceInfo) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            if device.isAttached {
+                let msg = self.detachUSBDevice(locationID: device.locationID)
+                MLTLogger.shared.log(msg)
+            } else {
+                do {
+                    let msg = try self.attachUSBDeviceSync(locationID: device.locationID)
+                    MLTLogger.shared.log(msg)
+                } catch {
+                    MLTLogger.shared.log("USB share failed for \(device.displayName): \(error.localizedDescription)", level: "WARN")
+                    DispatchQueue.main.async {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "Could Not Share USB Device"
+                        alert.informativeText = "\(device.displayName) (\(device.vidPidString))\n\n\(error.localizedDescription)"
+                        alert.addButton(withTitle: "OK")
+                        NSApp.activate(ignoringOtherApps: true)
+                        alert.runModal()
+                    }
+                }
+            }
+        }
+    }
+
+    public func didSelectDetachAllUSBDevices() {
+        _ = detachAllUSBDevices()
+    }
+
+    public func didSelectRefreshUSBDevices() {
+        _ = vmManager.usbManager.refreshDevices(notify: true)
+    }
 
     public func didSelectOpenSettings() {
         openSettingsWindow()
@@ -788,6 +900,51 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
                 DispatchQueue.main.async { completion(res) }
             }
         )
+    }
+
+    public func settingsUSBDevices() -> [MLTUSBDeviceInfo] {
+        vmManager.usbManager.currentDevices()
+    }
+
+    public func settingsDidRequestRefreshUSB() -> [MLTUSBDeviceInfo] {
+        vmManager.usbManager.refreshDevices(notify: false)
+    }
+
+    public func settingsDidToggleUSBDevice(_ device: MLTUSBDeviceInfo, completion: @escaping (Result<String, Error>) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            if device.isAttached {
+                let msg = self.detachUSBDevice(locationID: device.locationID)
+                DispatchQueue.main.async { completion(.success(msg)) }
+            } else {
+                do {
+                    let msg = try self.attachUSBDeviceSync(locationID: device.locationID)
+                    DispatchQueue.main.async { completion(.success(msg)) }
+                } catch {
+                    DispatchQueue.main.async { completion(.failure(error)) }
+                }
+            }
+        }
+    }
+
+    public func settingsDidRequestDetachAllUSB() -> String {
+        detachAllUSBDevices()
+    }
+
+    public func settingsZshSyncSummary() -> String {
+        vmManager.zshSyncManager.status().lastSummary
+    }
+
+    public func settingsDidRequestSyncZshNow(completion: @escaping (Result<String, Error>) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            do {
+                let msg = try self.syncZshNowSync()
+                DispatchQueue.main.async { completion(.success(msg)) }
+            } catch {
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
     }
 
     public func settingsWindowDidOpen() {

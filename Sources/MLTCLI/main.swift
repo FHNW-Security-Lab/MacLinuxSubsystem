@@ -394,6 +394,11 @@ private func printUsage() {
                                          Manage which Linux GUI apps link to /Applications/Linux Apps (default: none)
       mls settings                       Open the native macOS Settings UI window
       mls config [show|set <key> <val>]  View or update configuration
+      mls usb [list|attach <id>|detach <id>|detach-all]
+                                         Share/detach macOS USB devices into Linux (also in tray icon)
+      mls shares [list|add <dir> [--name <n>] [--ro]|remove <n>]
+                                         Configure live Host <-> Linux shared folders (/mnt/shared)
+      mls zsh sync                       Trigger immediate one-way ~/.zshrc & ~/.oh-my-zsh sync
       mls iterm install                  Install/refresh iTerm2 Dynamic Profiles
       mls resize-disk <16..512> --yes    Resize Linux disk + guest ext4 filesystem (reboots VM, preserves data)
       mls reset [--distro <id>] [--disk-gb <N>] --yes
@@ -733,6 +738,151 @@ case "config":
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? enc.encode(cfg), let str = String(data: data, encoding: .utf8) {
             print(str)
+        }
+        exit(0)
+    }
+
+case "usb":
+    let sub = args.count > 1 ? args[1] : "list"
+    do {
+        switch sub {
+        case "attach", "share":
+            guard args.count >= 3 else {
+                fputs("Usage: mls usb attach <location-hex-or-vid:pid>\n", stderr)
+                exit(1)
+            }
+            let query = args[2].lowercased()
+            let listResp = try sendControl(MLTControlRequest(action: "usb_list"))
+            let devs = listResp.usbDevices ?? []
+            let matched = devs.first(where: {
+                String(format: "0x%x", $0.locationID) == query
+                    || String(format: "%x", $0.locationID) == query
+                    || "\($0.locationID)" == query
+                    || $0.vidPidString.lowercased() == query
+                    || $0.displayName.lowercased().contains(query)
+            })
+            guard let dev = matched else {
+                fputs("mls: USB device matching '\(args[2])' not found. Run `mls usb list`.\n", stderr)
+                exit(1)
+            }
+            let resp = try sendControl(MLTControlRequest(action: "usb_attach", usbLocationID: dev.locationID))
+            print(resp.message ?? (resp.ok ? "Shared \(dev.displayName)" : "Failed"))
+            exit(resp.ok ? 0 : 1)
+
+        case "detach", "unshare":
+            guard args.count >= 3 else {
+                fputs("Usage: mls usb detach <location-hex-or-vid:pid>\n", stderr)
+                exit(1)
+            }
+            let query = args[2].lowercased()
+            let listResp = try sendControl(MLTControlRequest(action: "usb_list"))
+            let devs = listResp.usbDevices ?? []
+            let matched = devs.first(where: {
+                String(format: "0x%x", $0.locationID) == query
+                    || String(format: "%x", $0.locationID) == query
+                    || "\($0.locationID)" == query
+                    || $0.vidPidString.lowercased() == query
+                    || $0.displayName.lowercased().contains(query)
+            })
+            guard let dev = matched else {
+                fputs("mls: USB device matching '\(args[2])' not found.\n", stderr)
+                exit(1)
+            }
+            let resp = try sendControl(MLTControlRequest(action: "usb_detach", usbLocationID: dev.locationID))
+            print(resp.message ?? "Detached")
+            exit(resp.ok ? 0 : 1)
+
+        case "detach-all":
+            let resp = try sendControl(MLTControlRequest(action: "usb_detach_all"))
+            print(resp.message ?? "Detached all USB devices")
+            exit(resp.ok ? 0 : 1)
+
+        default:
+            let resp = try sendControl(MLTControlRequest(action: "usb_list"))
+            let devs = resp.usbDevices ?? []
+            if devs.isEmpty {
+                print("No external USB devices detected on macOS.")
+            } else {
+                for d in devs {
+                    let state = d.isAttached ? "[shared port \(d.attachedPort ?? 0)]" : "[macOS]        "
+                    print(String(format: "  %@  0x%08x  %@  %@ (%@)", state, d.locationID, d.vidPidString, d.displayName, d.speedLabel))
+                }
+            }
+            exit(0)
+        }
+    } catch {
+        fputs("mls: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+case "zsh":
+    do {
+        let resp = try sendControl(MLTControlRequest(action: "sync_zsh"))
+        print(resp.message ?? (resp.ok ? "Synced Zsh" : "Failed"))
+        exit(resp.ok ? 0 : 1)
+    } catch {
+        fputs("mls: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+case "shares":
+    let sub = args.count > 1 ? args[1] : "list"
+    var cfg = MLTConfig.load()
+    switch sub {
+    case "add":
+        guard args.count >= 3 else {
+            fputs("Usage: mls shares add <macOS-folder-path> [--name <mount-name>] [--ro]\n", stderr)
+            exit(1)
+        }
+        let rawPath = (args[2] as NSString).expandingTildeInPath
+        let absPath = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: absPath, isDirectory: &isDir), isDir.boolValue else {
+            fputs("mls: directory does not exist: \(absPath)\n", stderr)
+            exit(1)
+        }
+        var customName = URL(fileURLWithPath: absPath).lastPathComponent
+        var ro = false
+        var i = 3
+        while i < args.count {
+            if args[i] == "--name", i + 1 < args.count { customName = args[i + 1]; i += 2 }
+            else if args[i] == "--ro" || args[i] == "--read-only" { ro = true; i += 1 }
+            else { i += 1 }
+        }
+        cfg.sharedFolders.removeAll { $0.hostPath == absPath || $0.name == customName }
+        cfg.sharedFolders.append(MLTSharedFolder(name: customName, hostPath: absPath, readOnly: ro, enabled: true))
+        try? cfg.save()
+        _ = try? sendControl(MLTControlRequest(action: "reload_shares"))
+        print("Added shared folder '\(customName)' (\(absPath)) -> /mnt/shared/\(customName)\(ro ? " [RO]" : "")")
+        exit(0)
+
+    case "remove", "rm":
+        guard args.count >= 3 else {
+            fputs("Usage: mls shares remove <name-or-path>\n", stderr)
+            exit(1)
+        }
+        let q = args[2]
+        let before = cfg.sharedFolders.count
+        cfg.sharedFolders.removeAll { $0.name == q || $0.hostPath == q }
+        if cfg.sharedFolders.count == before {
+            fputs("mls: shared folder '\(q)' not found.\n", stderr)
+            exit(1)
+        }
+        try? cfg.save()
+        _ = try? sendControl(MLTControlRequest(action: "reload_shares"))
+        print("Removed shared folder '\(q)'.")
+        exit(0)
+
+    default:
+        print("macOS Home (~): \(cfg.shareMacHome ? (cfg.shareMacHomeReadOnly ? "enabled (Read-Only) -> /mnt/mac" : "enabled (Read/Write) -> /mnt/mac") : "disabled")")
+        if cfg.sharedFolders.isEmpty {
+            print("Custom Shared Folders (/mnt/shared): none")
+        } else {
+            print("Custom Shared Folders (/mnt/shared):")
+            for f in cfg.sharedFolders {
+                let st = f.enabled ? (f.readOnly ? "[RO]" : "[RW]") : "[off]"
+                print("  \(st) /mnt/shared/\(f.name)  <-  \(f.hostPath)")
+            }
         }
         exit(0)
     }

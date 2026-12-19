@@ -787,9 +787,10 @@ public final class Provisioner {
         modprobe binfmt_misc 2>/dev/null || true
         modprobe virtio_balloon 2>/dev/null || true
 
-        mkdir -p /mnt/mac /mnt/rosetta /mnt/mlt_runtime /run/mlt
+        mkdir -p /mnt/mac /mnt/shared /mnt/rosetta /mnt/mlt_runtime /run/mlt
         chmod 0777 /run/mlt
         mountpoint -q /mnt/mac || mount -t virtiofs mlt_mac_home /mnt/mac 2>/dev/null || true
+        mountpoint -q /mnt/shared || mount -t virtiofs mlt_shares /mnt/shared 2>/dev/null || true
         mountpoint -q /mnt/rosetta || mount -t virtiofs mlt_rosetta /mnt/rosetta 2>/dev/null || true
         mountpoint -q /mnt/mlt_runtime || mount -t virtiofs mlt_runtime /mnt/mlt_runtime 2>/dev/null || true
 

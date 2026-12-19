@@ -21,6 +21,7 @@ const (
 	portWayland   = 5002
 	portDNS       = 5003
 	portTCPTunnel = 5004
+	portUSBIP     = 5005
 
 	maxFrameSize = 64 * 1024 * 1024
 )

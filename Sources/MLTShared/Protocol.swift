@@ -6,6 +6,74 @@ public enum MLTVSOCKPort {
     public static let wayland: UInt32 = 5002
     public static let dns: UInt32 = 5003
     public static let tcpTunnel: UInt32 = 5004
+    public static let usbIP: UInt32 = 5005
+}
+
+public struct MLTUSBDeviceInfo: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: UInt32 { locationID }
+    public var locationID: UInt32
+    public var vendorID: UInt16
+    public var productID: UInt16
+    public var vendorName: String
+    public var productName: String
+    public var serialNumber: String?
+    public var deviceClass: UInt8
+    public var speed: Int // USB/IP speed: 1=low, 2=full, 3=high, 5=super, 6=super+
+    public var isAttached: Bool
+    public var attachedPort: Int?
+    public var lastError: String?
+
+    public init(
+        locationID: UInt32,
+        vendorID: UInt16,
+        productID: UInt16,
+        vendorName: String,
+        productName: String,
+        serialNumber: String? = nil,
+        deviceClass: UInt8 = 0,
+        speed: Int = 3,
+        isAttached: Bool = false,
+        attachedPort: Int? = nil,
+        lastError: String? = nil
+    ) {
+        self.locationID = locationID
+        self.vendorID = vendorID
+        self.productID = productID
+        self.vendorName = vendorName
+        self.productName = productName
+        self.serialNumber = serialNumber
+        self.deviceClass = deviceClass
+        self.speed = speed
+        self.isAttached = isAttached
+        self.attachedPort = attachedPort
+        self.lastError = lastError
+    }
+
+    public var vidPidString: String {
+        String(format: "%04x:%04x", vendorID, productID)
+    }
+
+    public var displayName: String {
+        let p = productName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let v = vendorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !p.isEmpty && !v.isEmpty && !p.lowercased().hasPrefix(v.lowercased()) {
+            return "\(v) \(p)"
+        }
+        if !p.isEmpty { return p }
+        if !v.isEmpty { return "\(v) USB Device" }
+        return "USB Device \(vidPidString)"
+    }
+
+    public var speedLabel: String {
+        switch speed {
+        case 1: return "USB 1.0 Low"
+        case 2: return "USB 1.1 Full"
+        case 3: return "USB 2.0 High"
+        case 5: return "USB 3.0 Super"
+        case 6: return "USB 3.1 Super+"
+        default: return "USB"
+        }
+    }
 }
 
 public struct MLTStorageStats: Codable, Equatable, Sendable {
@@ -218,6 +286,7 @@ public struct MLTControlRequest: Codable, Sendable {
     public var cwd: String?
     public var distro: MLTDistro?
     public var diskSizeGB: Int?
+    public var usbLocationID: UInt32?
     public var configKey: String?
     public var configValue: String?
 
@@ -230,6 +299,7 @@ public struct MLTControlRequest: Codable, Sendable {
         cwd: String? = nil,
         distro: MLTDistro? = nil,
         diskSizeGB: Int? = nil,
+        usbLocationID: UInt32? = nil,
         configKey: String? = nil,
         configValue: String? = nil
     ) {
@@ -241,6 +311,7 @@ public struct MLTControlRequest: Codable, Sendable {
         self.cwd = cwd
         self.distro = distro
         self.diskSizeGB = diskSizeGB
+        self.usbLocationID = usbLocationID
         self.configKey = configKey
         self.configValue = configValue
     }
@@ -253,6 +324,7 @@ public struct MLTControlResponse: Codable, Sendable {
     public var apps: [MLTDesktopApp]?
     public var linkedApps: [String]?
     public var config: MLTConfig?
+    public var usbDevices: [MLTUSBDeviceInfo]?
 
     public init(
         ok: Bool,
@@ -260,7 +332,8 @@ public struct MLTControlResponse: Codable, Sendable {
         status: MLTStatusSnapshot? = nil,
         apps: [MLTDesktopApp]? = nil,
         linkedApps: [String]? = nil,
-        config: MLTConfig? = nil
+        config: MLTConfig? = nil,
+        usbDevices: [MLTUSBDeviceInfo]? = nil
     ) {
         self.ok = ok
         self.message = message
@@ -268,6 +341,7 @@ public struct MLTControlResponse: Codable, Sendable {
         self.apps = apps
         self.linkedApps = linkedApps
         self.config = config
+        self.usbDevices = usbDevices
     }
 }
 
@@ -331,6 +405,12 @@ public struct MLTGuestControlMsg: Codable, Sendable {
     public var dnsSearchDomains: [String]?
     public var vpnHostNetworking: Bool?
     public var mtu: Int?
+    public var usbDevID: UInt32?
+    public var usbSpeed: Int?
+    public var usbPort: Int?
+    public var shareMacHome: Bool?
+    public var defaultShell: String?
+    public var syncZsh: Bool?
     public var arch: MLTArch?
     public var desktopID: String?
     public var command: [String]?
@@ -349,6 +429,12 @@ public struct MLTGuestControlMsg: Codable, Sendable {
         dnsSearchDomains: [String]? = nil,
         vpnHostNetworking: Bool? = nil,
         mtu: Int? = nil,
+        usbDevID: UInt32? = nil,
+        usbSpeed: Int? = nil,
+        usbPort: Int? = nil,
+        shareMacHome: Bool? = nil,
+        defaultShell: String? = nil,
+        syncZsh: Bool? = nil,
         arch: MLTArch? = nil,
         desktopID: String? = nil,
         command: [String]? = nil,
@@ -366,6 +452,12 @@ public struct MLTGuestControlMsg: Codable, Sendable {
         self.dnsSearchDomains = dnsSearchDomains
         self.vpnHostNetworking = vpnHostNetworking
         self.mtu = mtu
+        self.usbDevID = usbDevID
+        self.usbSpeed = usbSpeed
+        self.usbPort = usbPort
+        self.shareMacHome = shareMacHome
+        self.defaultShell = defaultShell
+        self.syncZsh = syncZsh
         self.arch = arch
         self.desktopID = desktopID
         self.command = command

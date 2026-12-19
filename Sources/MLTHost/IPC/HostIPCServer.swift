@@ -16,6 +16,12 @@ public protocol HostIPCDelegate: AnyObject {
     func deleteAllLinuxData() throws -> String
     func resetAndReinstallLinuxSync(distro: MLTDistro?, diskSizeGB: Int?) throws -> String
     func resizeLinuxDiskSync(toGB: Int) throws -> String
+    func listUSBDevices(refresh: Bool) -> [MLTUSBDeviceInfo]
+    func attachUSBDeviceSync(locationID: UInt32) throws -> String
+    func detachUSBDevice(locationID: UInt32) -> String
+    func detachAllUSBDevices() -> String
+    func syncZshNowSync() throws -> String
+    func reloadSharedFoldersFromDisk() -> String
 }
 
 /// Exposes local user-only Unix sockets for the `mlt` CLI:
@@ -234,6 +240,44 @@ public final class HostIPCServer: @unchecked Sendable {
             } catch {
                 return MLTControlResponse(ok: false, message: error.localizedDescription)
             }
+
+        case "usb_list":
+            let devs = delegate.listUSBDevices(refresh: true)
+            return MLTControlResponse(ok: true, usbDevices: devs)
+
+        case "usb_attach":
+            guard let loc = req.usbLocationID else {
+                return MLTControlResponse(ok: false, message: "Missing usbLocationID")
+            }
+            do {
+                let msg = try delegate.attachUSBDeviceSync(locationID: loc)
+                return MLTControlResponse(ok: true, message: msg, usbDevices: delegate.listUSBDevices(refresh: false))
+            } catch {
+                return MLTControlResponse(ok: false, message: error.localizedDescription, usbDevices: delegate.listUSBDevices(refresh: false))
+            }
+
+        case "usb_detach":
+            guard let loc = req.usbLocationID else {
+                return MLTControlResponse(ok: false, message: "Missing usbLocationID")
+            }
+            let msg = delegate.detachUSBDevice(locationID: loc)
+            return MLTControlResponse(ok: true, message: msg, usbDevices: delegate.listUSBDevices(refresh: false))
+
+        case "usb_detach_all":
+            let msg = delegate.detachAllUSBDevices()
+            return MLTControlResponse(ok: true, message: msg, usbDevices: delegate.listUSBDevices(refresh: false))
+
+        case "sync_zsh":
+            do {
+                let msg = try delegate.syncZshNowSync()
+                return MLTControlResponse(ok: true, message: msg)
+            } catch {
+                return MLTControlResponse(ok: false, message: error.localizedDescription)
+            }
+
+        case "reload_shares":
+            let msg = delegate.reloadSharedFoldersFromDisk()
+            return MLTControlResponse(ok: true, message: msg, config: delegate.currentConfig())
 
         case "launch_app":
             guard let desktopID = req.desktopID else {

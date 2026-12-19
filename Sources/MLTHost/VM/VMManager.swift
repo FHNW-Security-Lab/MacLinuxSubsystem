@@ -33,6 +33,8 @@ public protocol VMManagerDelegate: AnyObject {
 public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDelegate, @unchecked Sendable {
     public weak var delegate: VMManagerDelegate?
     public let networkProxy = HostNetworkProxy()
+    public let usbManager = HostUSBManager()
+    public let zshSyncManager = ZshSyncManager()
 
     private let vmQueue = DispatchQueue(label: "dev.maclinuxterminal.vm-queue")
     private let stateLock = NSLock()
@@ -44,6 +46,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
     private var waylandListener: VZVirtioSocketListener?
     private var dnsListener: VZVirtioSocketListener?
     private var tcpTunnelListener: VZVirtioSocketListener?
+    private var usbIPListener: VZVirtioSocketListener?
     private var controlConnection: VZVirtioSocketConnection?
     private let controlWriteLock = NSLock()
 
@@ -58,6 +61,8 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
     private var stopWaiters: [(Result<Void, Error>) -> Void] = []
     private var resizeFSWaiters: [(Result<String, Error>) -> Void] = []
     private let resizeFSLock = NSLock()
+    private var usbAttachWaiters: [UInt32: (Result<Int, Error>) -> Void] = [:]
+    private let usbAttachLock = NSLock()
     private var isBootInProgress: Bool = false
 
     public var state: MLTVMState {
@@ -98,16 +103,35 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
             }
         }
         networkProxy.startMonitoring()
+
+        usbManager.onDevicesChanged = { [weak self] _ in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                self.delegate?.vmManager(self, didChangeState: self.state)
+            }
+        }
+        usbManager.startMonitoring()
     }
 
     public func updateConfig(_ newConfig: MLTConfig) {
-        let vpnChanged: Bool = stateLock.withLock {
-            let changed = self.config.vpnHostNetworking != newConfig.vpnHostNetworking
+        let (vpnChanged, sharesChanged, zshChanged): (Bool, Bool, Bool) = stateLock.withLock {
+            let v = self.config.vpnHostNetworking != newConfig.vpnHostNetworking
+            let s = self.config.shareMacHome != newConfig.shareMacHome
+                || self.config.shareMacHomeReadOnly != newConfig.shareMacHomeReadOnly
+                || self.config.sharedFolders != newConfig.sharedFolders
+            let z = self.config.defaultShell != newConfig.defaultShell
+                || self.config.syncZshFromMac != newConfig.syncZshFromMac
             self.config = newConfig
-            return changed
+            return (v, s, z)
+        }
+        if sharesChanged {
+            updateDirectorySharesLive(for: newConfig)
         }
         if vpnChanged && state == .running && guestReady {
             syncGuestNetwork()
+        }
+        if zshChanged && state == .running && guestReady {
+            syncGuestZsh(force: false)
         }
     }
 
@@ -194,12 +218,16 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         netConfig.attachment = VZNATNetworkDeviceAttachment()
         vmConfig.networkDevices = [netConfig]
 
-        // VirtioFS shares: macOS Home, Runtime (mlt-guestd), and Rosetta for Linux
+        // VirtioFS shares: macOS Home, Custom Shared Folders (live-updatable!), Runtime (mlt-guestd + zsh-sync), and Rosetta
         var shares: [VZDirectorySharingDeviceConfiguration] = []
 
         let homeFS = VZVirtioFileSystemDeviceConfiguration(tag: "mlt_mac_home")
-        homeFS.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: MLTPaths.homeDirectory, readOnly: false))
+        homeFS.share = Self.buildHomeDirectoryShare(cfg: cfg)
         shares.append(homeFS)
+
+        let customFS = VZVirtioFileSystemDeviceConfiguration(tag: "mlt_shares")
+        customFS.share = Self.buildCustomDirectoryShare(cfg: cfg)
+        shares.append(customFS)
 
         let runtimeFS = VZVirtioFileSystemDeviceConfiguration(tag: "mlt_runtime")
         runtimeFS.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: MLTPaths.runtimeDir, readOnly: true))
@@ -276,6 +304,50 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         tcp.delegate = self
         self.tcpTunnelListener = tcp
         socketDevice.setSocketListener(tcp, forPort: MLTVSOCKPort.tcpTunnel)
+
+        let usb = VZVirtioSocketListener()
+        usb.delegate = self
+        self.usbIPListener = usb
+        socketDevice.setSocketListener(usb, forPort: MLTVSOCKPort.usbIP)
+    }
+
+    // MARK: - Live-Updatable VirtioFS Directory Shares
+
+    private static func buildHomeDirectoryShare(cfg: MLTConfig) -> VZDirectoryShare {
+        if cfg.shareMacHome {
+            return VZSingleDirectoryShare(directory: VZSharedDirectory(url: MLTPaths.homeDirectory, readOnly: cfg.shareMacHomeReadOnly))
+        }
+        return VZMultipleDirectoryShare()
+    }
+
+    private static func buildCustomDirectoryShare(cfg: MLTConfig) -> VZMultipleDirectoryShare {
+        var dirs: [String: VZSharedDirectory] = [:]
+        let fm = FileManager.default
+        for folder in cfg.sharedFolders where folder.enabled {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: folder.hostPath, isDirectory: &isDir), isDir.boolValue else { continue }
+            guard let clean = VZMultipleDirectoryShare.canonicalizedName(from: folder.name), !clean.isEmpty else { continue }
+            dirs[clean] = VZSharedDirectory(url: URL(fileURLWithPath: folder.hostPath), readOnly: folder.readOnly)
+        }
+        return VZMultipleDirectoryShare(directories: dirs)
+    }
+
+    public func updateDirectorySharesLive(for cfg: MLTConfig) {
+        vmQueue.async { [weak self] in
+            guard let self, let vm = self.vm else { return }
+            for dev in vm.directorySharingDevices {
+                guard let fs = dev as? VZVirtioFileSystemDevice else { continue }
+                if fs.tag == "mlt_mac_home" {
+                    fs.share = Self.buildHomeDirectoryShare(cfg: cfg)
+                } else if fs.tag == "mlt_shares" {
+                    fs.share = Self.buildCustomDirectoryShare(cfg: cfg)
+                }
+            }
+            if self.state == .running && self.guestReady {
+                self.sendControlMessage(MLTGuestControlMsg(type: "set_shares", shareMacHome: cfg.shareMacHome))
+            }
+            MLTLogger.shared.log("Updated VirtioFS file shares live (macHome=\(cfg.shareMacHome) ro=\(cfg.shareMacHomeReadOnly), customFolders=\(cfg.sharedFolders.filter { $0.enabled }.count))")
+        }
     }
 
     // MARK: - Lifecycle: Start / Wake / Pause / Suspend / Stop
@@ -318,6 +390,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
                         self.setBalloonTargetMemoryMB(self.config.memoryMB)
                         self.syncGuestClock()
                         self.syncGuestNetwork()
+                        self.syncGuestZsh(force: false)
                         self.finishReadyWaiters(.success(()))
                         completion(.success(()))
                     case .failure(let err):
@@ -454,6 +527,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
     public func suspendOrStopToReclaimRAM(reason: String, completion: ((Result<Void, Error>) -> Void)? = nil) {
         vmQueue.async { [weak self] in
             guard let self else { return }
+            self.detachAllUSBDevices()
             let useSaveState = self.stateLock.withLock { self.config.suspendToDiskOnStop }
             guard let vm = self.vm else {
                 self.setState(.stopped)
@@ -596,7 +670,9 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         waylandListener = nil
         dnsListener = nil
         tcpTunnelListener = nil
+        usbIPListener = nil
         vm = nil
+        usbManager.detachAllLocalSessions()
     }
 
     public func setBalloonTargetMemoryMB(_ mb: Int) {
@@ -634,6 +710,8 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
                 self.startControlReadLoop(connection: conn)
                 self.syncGuestClock()
                 self.syncGuestNetwork()
+                let shareHome = self.stateLock.withLock { self.config.shareMacHome }
+                self.sendControlMessage(MLTGuestControlMsg(type: "set_shares", shareMacHome: shareHome))
                 self.sendControlMessage(MLTGuestControlMsg(type: "hello"))
                 self.sendControlMessage(MLTGuestControlMsg(type: "sync_apps"))
             case .failure:
@@ -695,6 +773,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
                 if let b = msg.x86Backend { _x86BackendActive = b }
             }
             MLTLogger.shared.log("Guest ready: x86_backend=\(msg.x86Backend ?? "?"), rosetta=\(msg.rosettaActive ?? false)")
+            self.syncGuestZsh(force: false)
             vmQueue.async { [weak self] in
                 self?.finishReadyWaiters(.success(()))
             }
@@ -718,6 +797,25 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
                 return w
             }
             for w in waiters { w(result) }
+        case "usb_attach_ack":
+            if let devID = msg.usbDevID {
+                let ok = msg.ok ?? false
+                let port = msg.usbPort ?? -1
+                let text = msg.message ?? (ok ? "Attached USB device" : "Failed to attach USB device")
+                let result: Result<Int, Error> = (ok && port >= 0)
+                    ? .success(port)
+                    : .failure(NSError(domain: "mlt.usb", code: 6, userInfo: [NSLocalizedDescriptionKey: text]))
+                let waiter = usbAttachLock.withLock { usbAttachWaiters.removeValue(forKey: devID) }
+                waiter?(result)
+            }
+        case "sync_zsh_ack":
+            if let text = msg.message {
+                MLTLogger.shared.log("Guest Zsh sync: \(text)")
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.delegate?.vmManager(self, didChangeState: self.state)
+            }
         case "log":
             if let text = msg.message {
                 MLTLogger.shared.log("[guest] \(text)")
@@ -756,6 +854,73 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
             vpnHostNetworking: vpnHostNet,
             mtu: snap.optimalMTU
         ))
+    }
+
+    /// Stages macOS `~/.zshrc` & `~/.oh-my-zsh` (one-way) into the read-only runtime share
+    /// and notifies Linux to apply default shell & sync if enabled.
+    public func syncGuestZsh(force: Bool = false) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let cfg = self.stateLock.withLock { self.config }
+            if cfg.syncZshFromMac {
+                _ = self.zshSyncManager.stageSnapshotFromMac(force: force)
+            }
+            if self.state == .running && self.guestReady {
+                self.sendControlMessage(MLTGuestControlMsg(
+                    type: "sync_zsh",
+                    defaultShell: cfg.defaultShell.rawValue,
+                    syncZsh: cfg.syncZshFromMac
+                ))
+            }
+        }
+    }
+
+    // MARK: - USB Device Attach / Detach (Host IOKit -> VSOCK 5005 -> Linux vhci-hcd)
+
+    public func attachUSBDeviceSync(locationID: UInt32, timeoutSeconds: TimeInterval = 15) throws -> String {
+        try ensureRunningSync()
+        let (devID, speed, displayName) = try usbManager.prepareAttach(locationID: locationID)
+
+        let sem = DispatchSemaphore(value: 0)
+        var out: Result<Int, Error> = .failure(VMManagerError.timeout("USB attach timed out"))
+        usbAttachLock.withLock {
+            usbAttachWaiters[devID] = { res in
+                out = res
+                sem.signal()
+            }
+        }
+        sendControlMessage(MLTGuestControlMsg(type: "usb_attach", usbDevID: devID, usbSpeed: speed))
+
+        if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            usbAttachLock.withLock { _ = usbAttachWaiters.removeValue(forKey: devID) }
+            _ = usbManager.cancelOrDetachLocal(locationID: locationID)
+            throw VMManagerError.timeout("Guest did not acknowledge USB attach within \(Int(timeoutSeconds))s")
+        }
+
+        do {
+            let port = try out.get()
+            usbManager.markAttachSucceeded(locationID: locationID, port: port)
+            return "Shared \(displayName) into Linux (USB port \(port))"
+        } catch {
+            _ = usbManager.cancelOrDetachLocal(locationID: locationID)
+            throw error
+        }
+    }
+
+    public func detachUSBDevice(locationID: UInt32) -> String {
+        let (port, name) = usbManager.cancelOrDetachLocal(locationID: locationID)
+        if let port, state == .running && guestReady {
+            sendControlMessage(MLTGuestControlMsg(type: "usb_detach", usbPort: port))
+        }
+        return "Detached \(name) from Linux"
+    }
+
+    public func detachAllUSBDevices() {
+        let attached = usbManager.currentDevices().filter { $0.isAttached }
+        for dev in attached {
+            _ = detachUSBDevice(locationID: dev.locationID)
+        }
+        usbManager.detachAllLocalSessions()
     }
 
     public func requestAppsSync() {
@@ -861,6 +1026,9 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
             return true
         case MLTVSOCKPort.tcpTunnel:
             networkProxy.handleTCPTunnelConnection(connection)
+            return true
+        case MLTVSOCKPort.usbIP:
+            usbManager.handleUSBVSOCKConnection(connection)
             return true
         default:
             return false

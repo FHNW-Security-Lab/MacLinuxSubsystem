@@ -20,6 +20,13 @@ Native Apple Silicon macOS Linux subsystem powered by Apple's `Virtualization.fr
 - **Opt-In `/Applications/Linux Apps/*.app` Launchers (Default: None)** + Default Terminal Apps:
   - `/Applications/LTerm(Arm).app` and `/Applications/LTerm(x86_64).app` are enabled by default (toggleable in Settings).
   - Linux GUI apps are **opt-in** (default: none linked) — toggle individual apps in **Settings → Linux Apps**, the menu bar, or via `mls apps link <app>` / `mls apps unlink <app>`.
+- **1-Click USB Device Passthrough (Tray Icon & Settings)**:
+  - Share external macOS USB devices directly into Linux (visible in both ARM64 & x86_64) via the **Menu Bar Tray Icon → `USB Devices`** submenu, **Settings → Sharing & Zsh**, or `mls usb list|attach|detach`.
+  - Uses native macOS IOKit USB + Virtio-VSOCK + Linux kernel `vhci-hcd` (USB/IP) — zero restricted Apple entitlements, zero extra guest packages, zero idle battery overhead.
+- **Configurable Live Host ↔ Linux File Sharing**:
+  - Share macOS Home (`~` → `/mnt/mac` & `~/Mac`, toggleable Read/Write or Read-Only) plus unlimited custom macOS folders mounted **live** without rebooting at `/mnt/shared/<name>` & `~/Shared/<name>` via `VZMultipleDirectoryShare` (**Settings → Sharing & Zsh** or `mls shares add|remove|list`).
+- **Zsh Default Shell & Automatic One-Way macOS Sync**:
+  - Defaults to `zsh` in both ARM64 and x86_64 Linux and automatically one-way syncs macOS `~/.zshrc` & `~/.oh-my-zsh` on every VM start and resume (never writes back to macOS; put Linux-only overrides in `~/.zshrc.linux.local`). Toggleable in **Settings → Sharing & Zsh** or `mls config set zsh-sync true|false`.
 - **macOS VPN & Corporate Firewall Ready**:
   - Built-in **Host/VPN Networking** over Virtio-VSOCK (toggleable live in **Settings → VM & Network**): routes Linux DNS directly through macOS's native resolver (`mDNSResponder` / split-DNS / `/etc/hosts`) and outbound TCP through native macOS host sockets, with automatic VPN interface detection and MTU clamping — works seamlessly with Cisco AnyConnect, GlobalProtect, WireGuard, OpenVPN, Tailscale, and corporate firewalls.
 - **Storage Visibility, Live/Offline Disk Resize, Clean Reset & Delete All Data**:
@@ -97,6 +104,10 @@ mls config set keyboard auto            # auto (mirrors macOS layout) | de-us | 
 mls config set same-folder-tab true     # enables same-folder new tab in iTerm2 (Linux & native macOS)
 mls config set ctrl-t-tab true          # Ctrl+T opens new Linux tab in addition to Cmd+T
 mls config set vpn-network true         # route Linux DNS & TCP through macOS host sockets / VPN
+mls config set zsh-sync true            # one-way sync macOS ~/.zshrc & ~/.oh-my-zsh on VM start/resume
+mls config set default-shell zsh        # zsh | bash
+mls config set share-mac-home true      # mount macOS ~ at /mnt/mac (and ~/Mac)
+mls config set share-mac-home-ro false  # read-only macOS home share
 mls config set disk-gb 64               # virtual sparse disk capacity (16..512 GB, used on reset/init)
 mls config set ram 4096
 mls config set cpu 4

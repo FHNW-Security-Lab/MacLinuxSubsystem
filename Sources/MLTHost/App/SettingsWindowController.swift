@@ -29,6 +29,12 @@ public protocol SettingsWindowDelegate: AnyObject {
         progress: @escaping (String) -> Void,
         completion: @escaping (Result<String, Error>) -> Void
     )
+    func settingsUSBDevices() -> [MLTUSBDeviceInfo]
+    func settingsDidRequestRefreshUSB() -> [MLTUSBDeviceInfo]
+    func settingsDidToggleUSBDevice(_ device: MLTUSBDeviceInfo, completion: @escaping (Result<String, Error>) -> Void)
+    func settingsDidRequestDetachAllUSB() -> String
+    func settingsZshSyncSummary() -> String
+    func settingsDidRequestSyncZshNow(completion: @escaping (Result<String, Error>) -> Void)
     func settingsWindowDidOpen()
     func settingsWindowDidClose()
 }
@@ -50,6 +56,10 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var resetDiskSizeGB: Int
     @Published public var maintenanceBusy: Bool = false
     @Published public var maintenanceProgress: String = ""
+    @Published public var usbDevices: [MLTUSBDeviceInfo] = []
+    @Published public var usbBusyLocationID: UInt32? = nil
+    @Published public var zshSyncSummary: String = ""
+    @Published public var zshSyncBusy: Bool = false
 
     public weak var delegate: SettingsWindowDelegate?
 
@@ -85,6 +95,8 @@ public final class SettingsViewModel: ObservableObject {
         self.itermInstalled = ITermIntegration.isITermInstalled()
         self.macOSDefaultSameFolderActive = ITermIntegration.isMacOSDefaultProfileSameFolderEnabled()
         self.storageStats = newStatus.storage ?? MLTStorageStats.collect()
+        self.usbDevices = d.settingsUSBDevices()
+        self.zshSyncSummary = d.settingsZshSyncSummary()
         if !maintenanceBusy {
             self.resetDistro = newCfg.distro
             self.resetDiskSizeGB = newCfg.diskSizeGB
@@ -209,6 +221,82 @@ public final class SettingsViewModel: ObservableObject {
         }
     }
 
+    public func addSharedFolderViaPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Share Folder"
+        panel.message = "Choose a macOS folder to share live into Linux at /mnt/shared/<name> (and ~/Shared/<name>)"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let path = url.path
+        if config.sharedFolders.contains(where: { $0.hostPath == path }) {
+            showBanner("Folder \"\(url.lastPathComponent)\" is already shared.")
+            return
+        }
+        var baseName = url.lastPathComponent
+        if baseName.isEmpty || baseName == "/" { baseName = "folder" }
+        var uniqueName = baseName
+        var idx = 2
+        let existingNames = Set(config.sharedFolders.map { $0.name.lowercased() })
+        while existingNames.contains(uniqueName.lowercased()) {
+            uniqueName = "\(baseName)-\(idx)"
+            idx += 1
+        }
+        config.sharedFolders.append(MLTSharedFolder(name: uniqueName, hostPath: path, readOnly: false, enabled: true))
+        saveConfig(banner: "Shared \"\(uniqueName)\" live at /mnt/shared/\(uniqueName)")
+    }
+
+    public func removeSharedFolder(id: String) {
+        config.sharedFolders.removeAll { $0.id == id }
+        saveConfig(banner: "Removed shared folder (applied live).")
+    }
+
+    public func refreshUSBDevices() {
+        if let list = delegate?.settingsDidRequestRefreshUSB() {
+            self.usbDevices = list
+        }
+    }
+
+    public func toggleUSBDevice(_ device: MLTUSBDeviceInfo) {
+        guard usbBusyLocationID == nil else { return }
+        usbBusyLocationID = device.locationID
+        delegate?.settingsDidToggleUSBDevice(device) { [weak self] result in
+            guard let self else { return }
+            self.usbBusyLocationID = nil
+            self.refreshFromDelegate()
+            switch result {
+            case .success(let msg):
+                self.showBanner(msg)
+            case .failure(let err):
+                self.showBanner("USB error: \(err.localizedDescription)")
+            }
+        }
+    }
+
+    public func detachAllUSB() {
+        let msg = delegate?.settingsDidRequestDetachAllUSB() ?? "Detached all USB devices"
+        refreshFromDelegate()
+        showBanner(msg)
+    }
+
+    public func syncZshNow() {
+        guard !zshSyncBusy else { return }
+        zshSyncBusy = true
+        delegate?.settingsDidRequestSyncZshNow { [weak self] result in
+            guard let self else { return }
+            self.zshSyncBusy = false
+            self.refreshFromDelegate()
+            switch result {
+            case .success(let msg):
+                self.showBanner(msg)
+            case .failure(let err):
+                self.showBanner("Zsh sync failed: \(err.localizedDescription)")
+            }
+        }
+    }
+
     public var filteredApps: [MLTDesktopApp] {
         discoveredApps.filter { app in
             if archFilter == 1 && app.arch != .arm64 { return false }
@@ -295,29 +383,35 @@ private struct MLTSettingsRootView: View {
                     }
                     .tag(0)
 
+                SharingUSBZshSettingsTab(vm: vm)
+                    .tabItem {
+                        Label("Sharing & Zsh", systemImage: "folder.badge.gearshape")
+                    }
+                    .tag(1)
+
                 ITermSettingsTab(vm: vm)
                     .tabItem {
                         Label("iTerm2 & Tabs", systemImage: "rectangle.stack")
                     }
-                    .tag(1)
+                    .tag(2)
 
                 PowerSettingsTab(vm: vm)
                     .tabItem {
                         Label("Power & Battery", systemImage: "battery.100.bolt")
                     }
-                    .tag(2)
+                    .tag(3)
 
                 StorageResetSettingsTab(vm: vm)
                     .tabItem {
                         Label("Storage & Reset", systemImage: "internaldrive")
                     }
-                    .tag(3)
+                    .tag(4)
 
                 GeneralVMSettingsTab(vm: vm)
                     .tabItem {
                         Label("VM & Network", systemImage: "network")
                     }
-                    .tag(4)
+                    .tag(5)
             }
             .padding(16)
 
@@ -334,7 +428,287 @@ private struct MLTSettingsRootView: View {
                 .background(Color(nsColor: .controlBackgroundColor))
             }
         }
-        .frame(minWidth: 700, minHeight: 540)
+        .frame(minWidth: 740, minHeight: 560)
+    }
+}
+
+// MARK: - Tab 2: File Sharing, USB Devices & Zsh Sync
+
+private struct SharingUSBZshSettingsTab: View {
+    @ObservedObject var vm: SettingsViewModel
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                // 1. Host <-> Linux File Sharing (Live VirtioFS!)
+                GroupBox("Host ↔ Linux File Sharing (Live — No Reboot Needed)") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Share macOS Home Folder (~)")
+                                    .font(.body.weight(.semibold))
+                                Text("Accessible inside Linux (ARM64 & x86_64) at /mnt/mac and ~/Mac")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Toggle("Read-Only", isOn: Binding(
+                                get: { vm.config.shareMacHomeReadOnly },
+                                set: {
+                                    vm.config.shareMacHomeReadOnly = $0
+                                    vm.saveConfig(banner: $0 ? "macOS Home share set to Read-Only (live)." : "macOS Home share set to Read/Write (live).")
+                                }
+                            ))
+                            .disabled(!vm.config.shareMacHome)
+                            .font(.caption)
+
+                            Toggle("", isOn: Binding(
+                                get: { vm.config.shareMacHome },
+                                set: {
+                                    vm.config.shareMacHome = $0
+                                    vm.saveConfig(banner: $0 ? "Enabled macOS Home sharing at /mnt/mac." : "Disabled macOS Home sharing.")
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                        }
+
+                        Divider()
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Custom Shared Folders (/mnt/shared/<name> & ~/Shared/<name>)")
+                                    .font(.callout.weight(.semibold))
+                                Text("Add any macOS directory (Downloads, Projects, External Drives) to exchange files live.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                vm.addSharedFolderViaPanel()
+                            } label: {
+                                Label("Add Folder…", systemImage: "folder.badge.plus")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+
+                        if vm.config.sharedFolders.isEmpty {
+                            Text("No custom folders added yet. Click \"Add Folder…\" to share any macOS folder into /mnt/shared.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .padding(.vertical, 4)
+                        } else {
+                            VStack(spacing: 6) {
+                                ForEach(vm.config.sharedFolders.indices, id: \.self) { idx in
+                                    let folder = vm.config.sharedFolders[idx]
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "folder.fill")
+                                            .foregroundColor(folder.enabled ? .accentColor : .secondary)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text("/mnt/shared/\(folder.name)")
+                                                .font(.callout.weight(.medium))
+                                            Text(folder.hostPath)
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Toggle("RO", isOn: Binding(
+                                            get: { vm.config.sharedFolders[idx].readOnly },
+                                            set: {
+                                                vm.config.sharedFolders[idx].readOnly = $0
+                                                vm.saveConfig(banner: "Updated \(folder.name) permissions (live).")
+                                            }
+                                        ))
+                                        .font(.caption)
+                                        .help("Mount read-only inside Linux")
+
+                                        Toggle("", isOn: Binding(
+                                            get: { vm.config.sharedFolders[idx].enabled },
+                                            set: {
+                                                vm.config.sharedFolders[idx].enabled = $0
+                                                vm.saveConfig(banner: $0 ? "Enabled share \(folder.name) (live)." : "Disabled share \(folder.name) (live).")
+                                            }
+                                        ))
+                                        .toggleStyle(.switch)
+                                        .labelsHidden()
+
+                                        Button {
+                                            NSWorkspace.shared.open(URL(fileURLWithPath: folder.hostPath))
+                                        } label: {
+                                            Image(systemName: "arrow.up.right.square")
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .help("Reveal in Finder")
+
+                                        Button(role: .destructive) {
+                                            vm.removeSharedFolder(id: folder.id)
+                                        } label: {
+                                            Image(systemName: "trash")
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .help("Remove shared folder")
+                                    }
+                                    .padding(.vertical, 3)
+                                    if idx < vm.config.sharedFolders.count - 1 {
+                                        Divider()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(8)
+                }
+
+                // 2. Zsh Default Shell & One-Way macOS -> Linux Sync
+                GroupBox("Default Shell & One-Way Zsh / Oh-My-Zsh Sync (macOS → Linux)") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Default Linux Shell:")
+                                .frame(width: 170, alignment: .leading)
+                            Picker("", selection: Binding(
+                                get: { vm.config.defaultShell },
+                                set: {
+                                    vm.config.defaultShell = $0
+                                    vm.saveConfig(banner: "Default Linux shell set to \($0.rawValue) (applies to new terminals).")
+                                }
+                            )) {
+                                ForEach(MLTDefaultShell.allCases, id: \.rawValue) { sh in
+                                    Text(sh.displayName).tag(sh)
+                                }
+                            }
+                            .labelsHidden()
+                        }
+
+                        Divider()
+
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Sync ~/.zshrc & ~/.oh-my-zsh from macOS → Linux (One-Way)")
+                                    .font(.body.weight(.semibold))
+                                Text("Automatically syncs your macOS .zshrc and Oh-My-Zsh themes/plugins one-way into Linux on every VM start & resume (changes in Linux never overwrite macOS). Put Linux-only overrides in ~/.zshrc.linux.local.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { vm.config.syncZshFromMac },
+                                set: {
+                                    vm.config.syncZshFromMac = $0
+                                    vm.saveConfig(banner: $0 ? "Enabled one-way Zsh & Oh-My-Zsh sync (macOS → Linux)." : "Disabled automatic Zsh sync.")
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                        }
+
+                        HStack(spacing: 10) {
+                            Text(vm.zshSyncSummary.isEmpty ? "Ready" : vm.zshSyncSummary)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Button {
+                                vm.syncZshNow()
+                            } label: {
+                                if vm.zshSyncBusy {
+                                    Text("Syncing...")
+                                } else {
+                                    Label("Sync Zsh Now", systemImage: "arrow.triangle.2.circlepath")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(vm.zshSyncBusy || !vm.config.syncZshFromMac)
+                        }
+                    }
+                    .padding(8)
+                }
+
+                // 3. USB Device Passthrough (Also accessible directly in the Menu Bar Tray Icon!)
+                GroupBox("USB Devices (Also Available Directly in the Menu Bar Tray Icon)") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Toggle any external USB device to pass it through into Linux (USB/IP via kernel vhci-hcd, visible in both ARM64 & x86_64).")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Button {
+                                vm.refreshUSBDevices()
+                                vm.showBanner("Refreshed USB devices.")
+                            } label: {
+                                Label("Refresh", systemImage: "arrow.clockwise")
+                            }
+                            .controlSize(.small)
+
+                            if vm.usbDevices.contains(where: { $0.isAttached }) {
+                                Button("Detach All") {
+                                    vm.detachAllUSB()
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+
+                        if vm.usbDevices.isEmpty {
+                            Text("No external USB devices currently connected.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .padding(.vertical, 6)
+                        } else {
+                            Divider()
+                            VStack(spacing: 6) {
+                                ForEach(vm.usbDevices) { dev in
+                                    HStack(spacing: 10) {
+                                        Image(systemName: dev.isAttached ? "cable.connector.horizontal" : "cable.connector")
+                                            .foregroundColor(dev.isAttached ? .green : .secondary)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            HStack(spacing: 6) {
+                                                Text(dev.displayName)
+                                                    .font(.callout.weight(.medium))
+                                                Text(dev.vidPidString)
+                                                    .font(.caption2.monospaced())
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.secondary.opacity(0.15))
+                                                    .cornerRadius(4)
+                                                Text(dev.speedLabel)
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary)
+                                            }
+                                            if let err = dev.lastError, !err.isEmpty {
+                                                Text(err)
+                                                    .font(.caption2)
+                                                    .foregroundColor(.orange)
+                                                    .lineLimit(2)
+                                            } else if dev.isAttached {
+                                                Text("Shared into Linux (vhci port \(dev.attachedPort ?? 0))")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.green)
+                                            }
+                                        }
+                                        Spacer()
+                                        if vm.usbBusyLocationID == dev.locationID {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Toggle("", isOn: Binding(
+                                                get: { dev.isAttached },
+                                                set: { _ in vm.toggleUSBDevice(dev) }
+                                            ))
+                                            .toggleStyle(.switch)
+                                            .labelsHidden()
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        }
+                    }
+                    .padding(8)
+                }
+            }
+            .padding(.top, 4)
+        }
     }
 }
 
@@ -1203,8 +1577,8 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
                 let win = NSWindow(contentViewController: hosting)
                 win.title = "MacLinuxSubsystem Settings"
                 win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-                win.setContentSize(NSSize(width: 720, height: 610))
-                win.minSize = NSSize(width: 680, height: 540)
+                win.setContentSize(NSSize(width: 760, height: 630))
+                win.minSize = NSSize(width: 740, height: 560)
                 win.isReleasedWhenClosed = false
                 win.delegate = self
                 win.center()

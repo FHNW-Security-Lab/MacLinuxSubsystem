@@ -164,12 +164,21 @@ func buildLinuxEnv(user userInfo, arch, term string, extra map[string]string) []
 }
 
 func resolveExecCommand(arch string, reqCmd []string, user userInfo) (string, []string) {
+	rootPrefix := ""
+	if arch == "x86_64" {
+		rootPrefix = x86RootDir
+	}
 	if len(reqCmd) == 0 {
-		shell := user.Shell
-		if shell == "" {
-			shell = "/bin/bash"
+		candidates := []string{user.Shell, "/usr/bin/zsh", "/bin/zsh", "/bin/bash", "/bin/sh"}
+		for _, sh := range candidates {
+			if sh == "" {
+				continue
+			}
+			if st, err := os.Stat(filepath.Join(rootPrefix, sh)); err == nil && !st.IsDir() {
+				return sh, []string{sh, "-l"}
+			}
 		}
-		return shell, []string{shell, "-l"}
+		return "/bin/bash", []string{"/bin/bash", "-l"}
 	}
 	// Resolve relative binary via /bin/bash -lc or direct path
 	bin := reqCmd[0]
@@ -177,10 +186,6 @@ func resolveExecCommand(arch string, reqCmd []string, user userInfo) (string, []
 		return bin, reqCmd
 	}
 	// Search standard PATH inside target root
-	rootPrefix := ""
-	if arch == "x86_64" {
-		rootPrefix = x86RootDir
-	}
 	for _, dir := range []string{"/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin", "/usr/sbin", "/sbin"} {
 		cand := filepath.Join(rootPrefix, dir, bin)
 		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
