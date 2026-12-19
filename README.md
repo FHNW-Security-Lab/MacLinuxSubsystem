@@ -108,6 +108,7 @@ mls config set zsh-sync true            # one-way sync macOS ~/.zshrc & ~/.oh-my
 mls config set default-shell zsh        # zsh | bash
 mls config set share-mac-home true      # mount macOS ~ at /mnt/mac (and ~/Mac)
 mls config set share-mac-home-ro false  # read-only macOS home share
+mls config set launch-at-login true     # start silently in menu bar on macOS login/boot (VM stays stopped)
 mls config set disk-gb 64               # virtual sparse disk capacity (16..512 GB, used on reset/init)
 mls config set ram 4096
 mls config set cpu 4

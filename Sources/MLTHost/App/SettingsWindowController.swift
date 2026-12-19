@@ -64,7 +64,9 @@ public final class SettingsViewModel: ObservableObject {
     public weak var delegate: SettingsWindowDelegate?
 
     public init(config: MLTConfig, status: MLTStatusSnapshot, apps: [MLTDesktopApp]) {
-        self.config = config
+        var initialCfg = config
+        initialCfg.launchAtLogin = LaunchAtLoginManager.isEnabled()
+        self.config = initialCfg
         self.status = status
         self.discoveredApps = apps
         self.resetDistro = config.distro
@@ -90,6 +92,7 @@ public final class SettingsViewModel: ObservableObject {
         let newCfg = d.settingsConfig()
         let newStatus = d.settingsSnapshot()
         self.config = newCfg
+        self.config.launchAtLogin = LaunchAtLoginManager.isEnabled()
         self.status = newStatus
         self.discoveredApps = d.settingsDiscoveredApps()
         self.itermInstalled = ITermIntegration.isITermInstalled()
@@ -1420,6 +1423,32 @@ private struct GeneralVMSettingsTab: View {
                         .disabled(vm.status.vmState == .stopped || vm.status.vmState == .notProvisioned || vm.status.vmState == .provisioning)
                     }
                     .padding(6)
+                }
+
+                GroupBox("Startup & Login") {
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Start MacLinuxSubsystem automatically at macOS login")
+                                .font(.body.weight(.semibold))
+                            Text("Launches silently in the menu bar on boot (--background). The Linux VM remains stopped (0% CPU, 0 MB RAM) until you open a terminal or Linux app.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { vm.config.launchAtLogin },
+                            set: { enabled in
+                                vm.config.launchAtLogin = enabled
+                                vm.saveConfig(banner: enabled
+                                    ? "Enabled start at macOS login (LaunchAgent installed)."
+                                    : "Disabled start at macOS login.")
+                            }
+                        ))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                    }
+                    .padding(8)
                 }
 
                 GroupBox("Network & VPN") {

@@ -275,6 +275,10 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
             cfg.shareMacHome = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
         case "share-mac-home-ro":
             cfg.shareMacHomeReadOnly = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
+        case "launch-at-login", "autostart", "start-on-boot", "login":
+            let enabled = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
+            try LaunchAtLoginManager.setEnabled(enabled)
+            cfg.launchAtLogin = enabled
         default:
             throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Unknown config key: \(key)"])
         }
@@ -686,7 +690,23 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
     public func desktopAppsForMenu() -> [MLTDesktopApp] { syncedDesktopApps() }
     public func linkedAppKeysForMenu() -> Set<String> { Set(currentConfig().linkedApps) }
     public func isITermSameFolderTabEnabledForMenu() -> Bool { currentConfig().itermOpenTabInSameFolder }
+    public func isLaunchAtLoginEnabledForMenu() -> Bool { LaunchAtLoginManager.isEnabled() }
     public func usbDevicesForMenu() -> [MLTUSBDeviceInfo] { vmManager.usbManager.refreshDevices(notify: false) }
+
+    public func didToggleLaunchAtLogin() {
+        let next = !LaunchAtLoginManager.isEnabled()
+        do {
+            try LaunchAtLoginManager.setEnabled(next)
+            var cfg = currentConfig()
+            cfg.launchAtLogin = next
+            try? cfg.save()
+            configLock.withLock { self.config = cfg }
+            statusBar?.refresh(snapshot: currentStatusSnapshot())
+            settingsWindow?.refresh()
+        } catch {
+            MLTLogger.shared.log("Failed to toggle Launch at Login: \(error.localizedDescription)", level: "WARN")
+        }
+    }
 
     public func didToggleUSBDevice(_ device: MLTUSBDeviceInfo) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -807,6 +827,9 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         appBundleSync.applyLinkedKeys(Set(newCfg.linkedApps))
         if newCfg.itermOpenTabInSameFolder != prevSameFolder {
             ITermIntegration.applySameFolderTabSetting(newCfg.itermOpenTabInSameFolder)
+        }
+        if newCfg.launchAtLogin != LaunchAtLoginManager.isEnabled() {
+            _ = try? LaunchAtLoginManager.setEnabled(newCfg.launchAtLogin)
         }
         statusBar?.refresh(snapshot: currentStatusSnapshot())
         settingsWindow?.refresh()

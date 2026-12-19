@@ -172,6 +172,9 @@ public struct MLTConfig: Codable, Equatable, Sendable {
     /// One-way sync macOS `~/.zshrc` and `~/.oh-my-zsh` -> Linux on every VM start/resume.
     public var syncZshFromMac: Bool = true
 
+    /// Start MacLinuxSubsystem silently in the menu bar (`--background`) when macOS logs in / boots.
+    public var launchAtLogin: Bool = false
+
     /// Explicit opt-in allowlist of Linux GUI apps to link into `/Applications/Linux Apps/`.
     /// Format: `"<arch>:<desktop-id>"`, e.g. `"arm64:galculator.desktop"`.
     /// Empty by default — NO Linux GUI apps are linked unless explicitly added by the user!
@@ -213,6 +216,7 @@ public struct MLTConfig: Codable, Equatable, Sendable {
         sharedFolders = try c.decodeIfPresent([MLTSharedFolder].self, forKey: .sharedFolders) ?? d.sharedFolders
         defaultShell = try c.decodeIfPresent(MLTDefaultShell.self, forKey: .defaultShell) ?? d.defaultShell
         syncZshFromMac = try c.decodeIfPresent(Bool.self, forKey: .syncZshFromMac) ?? d.syncZshFromMac
+        launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? d.launchAtLogin
         linkedApps = try c.decodeIfPresent([String].self, forKey: .linkedApps) ?? []
     }
 

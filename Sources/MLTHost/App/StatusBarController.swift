@@ -7,11 +7,13 @@ public protocol StatusBarActionsDelegate: AnyObject {
     func desktopAppsForMenu() -> [MLTDesktopApp]
     func linkedAppKeysForMenu() -> Set<String>
     func isITermSameFolderTabEnabledForMenu() -> Bool
+    func isLaunchAtLoginEnabledForMenu() -> Bool
     func usbDevicesForMenu() -> [MLTUSBDeviceInfo]
     func didToggleUSBDevice(_ device: MLTUSBDeviceInfo)
     func didSelectDetachAllUSBDevices()
     func didSelectRefreshUSBDevices()
     func didSelectOpenSettings()
+    func didToggleLaunchAtLogin()
     func didSelectOpenTerminal(arch: MLTArch)
     func didSelectLaunchApp(_ app: MLTDesktopApp)
     func didToggleAppLink(_ app: MLTDesktopApp)
@@ -253,6 +255,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let loginItem = NSMenuItem(
+            title: "Start at macOS Login",
+            action: #selector(toggleLaunchAtLogin),
+            keyEquivalent: ""
+        )
+        loginItem.target = self
+        loginItem.state = delegate.isLaunchAtLoginEnabledForMenu() ? .on : .off
+        menu.addItem(loginItem)
+
         let sameFolderItem = NSMenuItem(
             title: "iTerm2: New Tab in Same Folder (Linux & macOS)",
             action: #selector(toggleITermSameFolder),
@@ -312,6 +323,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func resumeVM() { delegate?.didSelectResumeVM() }
     @objc private func stopVM() { delegate?.didSelectStopVM() }
     @objc private func syncApps() { delegate?.didSelectSyncApps() }
+    @objc private func toggleLaunchAtLogin() { delegate?.didToggleLaunchAtLogin() }
     @objc private func toggleITermSameFolder() { delegate?.didToggleITermSameFolderTab() }
     @objc private func installITerm() { delegate?.didSelectInstallITermProfiles() }
     @objc private func quitApp() { delegate?.didSelectQuit() }
