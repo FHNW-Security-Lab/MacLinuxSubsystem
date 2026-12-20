@@ -11,20 +11,16 @@ public protocol StatusBarActionsDelegate: AnyObject {
     func usbDevicesForMenu() -> [MLTUSBDeviceInfo]
     func didToggleUSBDevice(_ device: MLTUSBDeviceInfo)
     func didSelectDetachAllUSBDevices()
-    func didSelectRefreshUSBDevices()
     func didSelectOpenSettings()
     func didToggleLaunchAtLogin()
     func didSelectOpenTerminal(arch: MLTArch)
     func didSelectLaunchApp(_ app: MLTDesktopApp)
     func didToggleAppLink(_ app: MLTDesktopApp)
-    func didSelectUnlinkAllApps()
     func didSelectPowerMode(_ mode: MLTPowerMode)
     func didSelectPauseVM()
     func didSelectResumeVM()
     func didSelectStopVM()
-    func didSelectSyncApps()
     func didToggleITermSameFolderTab()
-    func didSelectInstallITermProfiles()
     func didSelectQuit()
 }
 
@@ -84,7 +80,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         case .running: stateLabel = "Running (\(snap.activePTYSessions) term, \(snap.activeGUIWindows) GUI)"
         case .paused: stateLabel = "Paused (0% CPU — Instant Wake)"
         case .stopped: stateLabel = "Stopped (0% CPU, 0 MB RAM)"
-        case .notProvisioned: stateLabel = "Not Provisioned (Run `mlt init`)"
+        case .notProvisioned: stateLabel = "Not Provisioned (Install in Settings)"
         default: stateLabel = snap.vmState.rawValue.capitalized
         }
 
@@ -153,12 +149,6 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                 linkMenu.addItem(toggleItem)
             }
         }
-        if !linkedKeys.isEmpty {
-            linkMenu.addItem(.separator())
-            let clearItem = NSMenuItem(title: "Unlink All Apps", action: #selector(unlinkAllApps), keyEquivalent: "")
-            clearItem.target = self
-            linkMenu.addItem(clearItem)
-        }
         let linkRoot = NSMenuItem(title: "Link to /Applications/Linux Apps (\(linkedKeys.count))", action: nil, keyEquivalent: "")
         linkRoot.submenu = linkMenu
         appsMenu.addItem(linkRoot)
@@ -167,13 +157,9 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         openFolder.target = self
         appsMenu.addItem(openFolder)
 
-        let manageInSettings = NSMenuItem(title: "Manage Linked Apps in Settings…", action: #selector(openSettings), keyEquivalent: "")
+        let manageInSettings = NSMenuItem(title: "Manage Apps in Settings…", action: #selector(openSettings), keyEquivalent: "")
         manageInSettings.target = self
         appsMenu.addItem(manageInSettings)
-
-        let syncNow = NSMenuItem(title: "Rescan Installed Linux Apps", action: #selector(syncApps), keyEquivalent: "")
-        syncNow.target = self
-        appsMenu.addItem(syncNow)
 
         let appsRoot = NSMenuItem(title: "Linux GUI Apps (\(apps.count) installed, \(linkedKeys.count) linked)", action: nil, keyEquivalent: "")
         appsRoot.submenu = appsMenu
@@ -201,15 +187,12 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                 usbMenu.addItem(item)
             }
         }
-        usbMenu.addItem(.separator())
         if attachedUSBCount > 0 {
+            usbMenu.addItem(.separator())
             let detachAll = NSMenuItem(title: "Detach All USB Devices", action: #selector(detachAllUSB), keyEquivalent: "")
             detachAll.target = self
             usbMenu.addItem(detachAll)
         }
-        let refreshUSB = NSMenuItem(title: "Refresh USB Devices", action: #selector(refreshUSBDevices), keyEquivalent: "")
-        refreshUSB.target = self
-        usbMenu.addItem(refreshUSB)
 
         let usbTitle = attachedUSBCount > 0
             ? "USB Devices (\(attachedUSBCount) shared / \(usbDevices.count))"
@@ -273,13 +256,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         sameFolderItem.state = delegate.isITermSameFolderTabEnabledForMenu() ? .on : .off
         menu.addItem(sameFolderItem)
 
-        let itermItem = NSMenuItem(title: "Install / Refresh iTerm2 Profiles", action: #selector(installITerm), keyEquivalent: "")
-        itermItem.target = self
-        menu.addItem(itermItem)
-
-        let logsItem = NSMenuItem(title: "Reveal Logs in Finder", action: #selector(revealLogs), keyEquivalent: "")
-        logsItem.target = self
-        menu.addItem(logsItem)
+        menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Quit MacLinuxSubsystem", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
@@ -302,8 +279,6 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    @objc private func unlinkAllApps() { delegate?.didSelectUnlinkAllApps() }
-
     @objc private func toggleUSBItem(_ sender: NSMenuItem) {
         if let dev = sender.representedObject as? MLTUSBDeviceInfo {
             delegate?.didToggleUSBDevice(dev)
@@ -311,7 +286,6 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func detachAllUSB() { delegate?.didSelectDetachAllUSBDevices() }
-    @objc private func refreshUSBDevices() { delegate?.didSelectRefreshUSBDevices() }
 
     @objc private func selectPowerMode(_ sender: NSMenuItem) {
         if let mode = MLTPowerMode(rawValue: sender.tag) {
@@ -322,19 +296,12 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func pauseVM() { delegate?.didSelectPauseVM() }
     @objc private func resumeVM() { delegate?.didSelectResumeVM() }
     @objc private func stopVM() { delegate?.didSelectStopVM() }
-    @objc private func syncApps() { delegate?.didSelectSyncApps() }
     @objc private func toggleLaunchAtLogin() { delegate?.didToggleLaunchAtLogin() }
     @objc private func toggleITermSameFolder() { delegate?.didToggleITermSameFolderTab() }
-    @objc private func installITerm() { delegate?.didSelectInstallITermProfiles() }
     @objc private func quitApp() { delegate?.didSelectQuit() }
 
     @objc private func openAppsFolder() {
         try? FileManager.default.createDirectory(at: MLTPaths.linuxAppsDir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(MLTPaths.linuxAppsDir)
-    }
-
-    @objc private func revealLogs() {
-        try? MLTPaths.ensureDirectories()
-        NSWorkspace.shared.open(MLTPaths.logsDir)
     }
 }

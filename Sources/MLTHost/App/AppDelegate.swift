@@ -738,10 +738,6 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         _ = detachAllUSBDevices()
     }
 
-    public func didSelectRefreshUSBDevices() {
-        _ = vmManager.usbManager.refreshDevices(notify: true)
-    }
-
     public func didSelectOpenSettings() {
         openSettingsWindow()
     }
@@ -750,10 +746,6 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         let key = MLTConfig.appLinkKey(arch: app.arch, id: app.id)
         let currentlyLinked = currentConfig().linkedApps.contains(key)
         _ = try? setAppLinked(query: key, arch: app.arch, linked: !currentlyLinked)
-    }
-
-    public func didSelectUnlinkAllApps() {
-        _ = try? unlinkAllApps()
     }
 
     public func didSelectOpenTerminal(arch: MLTArch) {
@@ -782,14 +774,6 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         vmManager.gracefulStop(reason: "menu bar action")
     }
 
-    public func didSelectSyncApps() {
-        DispatchQueue.global(qos: .userInitiated).async {
-            if (try? self.vmManager.ensureRunningSync()) != nil {
-                self.vmManager.requestAppsSync()
-            }
-        }
-    }
-
     public func didToggleITermSameFolderTab() {
         var cfg = currentConfig()
         cfg.itermOpenTabInSameFolder.toggle()
@@ -797,12 +781,6 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         configLock.withLock { self.config = cfg }
         ITermIntegration.applySameFolderTabSetting(cfg.itermOpenTabInSameFolder)
         statusBar?.refresh(snapshot: currentStatusSnapshot())
-        settingsWindow?.refresh()
-    }
-
-    public func didSelectInstallITermProfiles() {
-        let sameDir = currentConfig().itermOpenTabInSameFolder
-        ITermIntegration.applySameFolderTabSetting(sameDir)
         settingsWindow?.refresh()
     }
 
@@ -851,7 +829,11 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
     }
 
     public func settingsDidRequestRescanApps() {
-        didSelectSyncApps()
+        DispatchQueue.global(qos: .userInitiated).async {
+            if (try? self.vmManager.ensureRunningSync()) != nil {
+                self.vmManager.requestAppsSync()
+            }
+        }
     }
 
     public func settingsDidRequestVMStart() {
