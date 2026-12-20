@@ -373,7 +373,7 @@ private func printStatus(_ s: MLTStatusSnapshot) {
     let fwdCnt = s.forwardedPortsCount ?? 0
     let listenCnt = s.listeningPortsCount ?? 0
     let autoStr = (s.autoForwardLocalhostPorts ?? false) ? "Auto-Forward ON" : "Opt-In"
-    print("  Port Forwards:  \(fwdCnt) active, \(listenCnt) Linux 127.0.0.1 listening (\(autoStr))")
+    print("  Port Forwards:  \(fwdCnt) active, \(listenCnt) Linux listening (\(autoStr))")
     if let err = s.lastError, !err.isEmpty {
         print("  Last Error:     \(err)")
     }
@@ -404,8 +404,8 @@ private func printUsage() {
       mls config [show|set <key> <val>]  View or update configuration
       mls usb [list|attach <id>|detach <id>|detach-all]
                                          Share/detach macOS USB devices into Linux (also in tray icon)
-      mls ports [list|forward <port> [--host-port <p>] [--bind 127.0.0.1|0.0.0.0]|unforward <port>|unforward-all|add-rule <hostP> <guestP> [--bind <addr>]|remove-rule <hostP>]
-                                         Inspect & forward Linux 127.0.0.1 listening ports to macOS localhost (also in tray icon)
+      mls ports [list|forward <port> [--host-port <p>] [--bind 127.0.0.1|0.0.0.0] [--auto-offset]|unforward <port>|unforward-all|add-rule <hostP> <guestP> [--bind <addr>]|remove-rule <hostP>]
+                                         Inspect & forward any Linux listening port to macOS localhost (offers +1 if busy; auto-removes when freed)
       mls shares [list|add <dir> [--name <n>] [--ro]|remove <n>]
                                          Configure live Host <-> Linux shared folders (/mnt/shared)
       mls zsh sync                       Trigger immediate one-way ~/.zshrc & ~/.oh-my-zsh sync
@@ -831,22 +831,25 @@ case "ports":
         switch sub {
         case "forward", "add":
             guard args.count >= 3, let gPort = UInt16(args[2]), gPort > 0 else {
-                fputs("Usage: mls ports forward <linux-port> [--host-port <p>] [--bind 127.0.0.1|0.0.0.0]\n", stderr)
+                fputs("Usage: mls ports forward <linux-port> [--host-port <p>] [--bind 127.0.0.1|0.0.0.0] [--auto-offset]\n", stderr)
                 exit(1)
             }
             var hPort: UInt16?
             var bindAddr = "127.0.0.1"
+            var autoOff = false
             var i = 3
             while i < args.count {
                 if args[i] == "--host-port", i + 1 < args.count { hPort = UInt16(args[i + 1]); i += 2 }
                 else if args[i] == "--bind", i + 1 < args.count { bindAddr = args[i + 1]; i += 2 }
+                else if args[i] == "--auto-offset" || args[i] == "-f" { autoOff = true; i += 1 }
                 else { i += 1 }
             }
             let resp = try sendControl(MLTControlRequest(
                 action: "port_forward",
                 guestPort: gPort,
                 hostPort: hPort,
-                hostBindAddress: bindAddr
+                hostBindAddress: bindAddr,
+                autoOffset: autoOff
             ))
             print(resp.message ?? (resp.ok ? "Forwarded port :\(gPort)" : "Failed"))
             exit(resp.ok ? 0 : 1)
@@ -909,12 +912,12 @@ case "ports":
             if let st = resp.status, let ip = st.guestIP, !ip.isEmpty {
                 print("Linux NAT IP: \(ip)\(st.hostGatewayIP.map { "  (Host Gateway: \($0))" } ?? "")")
             }
-            print("Auto-Forward Localhost Ports (WSL2-style): \(cfg.autoForwardLocalhostPorts ? "ON" : "OFF (opt-in)")")
+            print("Auto-Forward Listening Ports (WSL2-style): \(cfg.autoForwardLocalhostPorts ? "ON" : "OFF (opt-in)")")
             let ports = resp.ports ?? []
             if ports.isEmpty {
-                print("Detected Linux 127.0.0.1 listening ports: none")
+                print("Detected Linux listening ports: none")
             } else {
-                print("Detected Linux 127.0.0.1 listening ports:")
+                print("Detected Linux listening ports:")
                 for p in ports {
                     let st = p.isForwarded
                         ? (p.isAutoForwarded ? "[auto -> \(p.hostBindAddress):\(p.hostPort)]" : "[fwd -> \(p.hostBindAddress):\(p.hostPort)]")

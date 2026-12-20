@@ -33,7 +33,8 @@ var (
 )
 
 // setAutoWatchPorts starts or stops the lightweight 2-second `/proc/net/tcp{,6}` change watcher.
-// Only runs when the user explicitly enables WSL2-style auto-forwarding; stays 0% CPU when disabled.
+// Runs ONLY when auto-forward is enabled OR at least one dynamic port forward is active
+// (so freed Linux ports immediately close their macOS forward), and stays 0% CPU when idle.
 func setAutoWatchPorts(enabled bool, onChange func([]guestPortInfo, string, string)) {
 	portWatchMu.Lock()
 	defer portWatchMu.Unlock()
@@ -55,7 +56,7 @@ func setAutoWatchPorts(enabled bool, onChange func([]guestPortInfo, string, stri
 	go func() {
 		var lastSig string
 		// Immediate initial push
-		ports := scanLocalhostListeningPorts()
+		ports := scanAllListeningPorts()
 		gIP, gwIP := detectGuestNATNetwork()
 		lastSig = portListSignature(ports, gIP, gwIP)
 		onChange(ports, gIP, gwIP)
@@ -67,7 +68,7 @@ func setAutoWatchPorts(enabled bool, onChange func([]guestPortInfo, string, stri
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				cur := scanLocalhostListeningPorts()
+				cur := scanAllListeningPorts()
 				curIP, curGW := detectGuestNATNetwork()
 				sig := portListSignature(cur, curIP, curGW)
 				if sig != lastSig {
@@ -90,11 +91,10 @@ func portListSignature(ports []guestPortInfo, guestIP, gwIP string) string {
 	return sb.String()
 }
 
-// scanLocalhostListeningPorts reads `/proc/net/tcp` and `/proc/net/tcp6` and returns ONLY TCP
-// sockets listening on localhost (`127.0.0.1`, `0.0.0.0`, `::1`, `::`, or `::ffff:127.0.0.1`),
-// excluding interface-only binds (e.g. `192.168.64.x`), non-127.0.0.1 loopback stubs
-// (`127.0.0.53`, `127.0.0.54`, `127.0.53.1`), and `mlt-guestd`'s own internal sockets.
-func scanLocalhostListeningPorts() []guestPortInfo {
+// scanAllListeningPorts reads `/proc/net/tcp` and `/proc/net/tcp6` and returns EVERY TCP
+// listening port in Linux (regardless of bind IP: 127.0.0.1, 0.0.0.0, NAT IP, LAN/Docker IP, ::1, ::, etc.),
+// excluding only `mlt-guestd`'s own internal sockets and systemd-resolved's fixed stub resolvers (`127.0.0.53`/`127.0.0.54`).
+func scanAllListeningPorts() []guestPortInfo {
 	type rawEntry struct {
 		port   uint16
 		addr   string
@@ -134,8 +134,12 @@ func scanLocalhostListeningPorts() []guestPortInfo {
 			if err != nil || portVal == 0 {
 				continue
 			}
-			addrLabel, ok := classifyLocalhostAddr(localParts[0], isIPv6)
+			addrLabel, ok := decodeProcAddr(localParts[0], isIPv6)
 			if !ok {
+				continue
+			}
+			// Skip Ubuntu/systemd internal DNS stub listeners (127.0.0.53 / 127.0.0.54)
+			if addrLabel == "127.0.0.53" || addrLabel == "127.0.0.54" {
 				continue
 			}
 			inode := fields[9]
@@ -164,7 +168,7 @@ func scanLocalhostListeningPorts() []guestPortInfo {
 	byPort := make(map[uint16]*guestPortInfo)
 	for _, e := range entries {
 		owner := inodeOwners[e.inode]
-		// Always hide mlt-guestd's own internal sockets (e.g., 127.0.0.1:15080 transparent proxy)
+		// Always hide mlt-guestd's own internal plumbing sockets (e.g., :15080 VPN proxy & 127.0.53.1:53 DNS)
 		if owner.pid == selfPID {
 			continue
 		}
@@ -183,8 +187,7 @@ func scanLocalhostListeningPorts() []guestPortInfo {
 		} else {
 			if !e.isIPv6 {
 				existing.IPv4 = true
-				// Prefer displaying explicit 127.0.0.1 or IPv4 label when both IPv4 & IPv6 listen
-				if e.addr == "127.0.0.1" || existing.ListenAddress == "::" || existing.ListenAddress == "::1" {
+				if existing.ListenAddress == "::" || existing.ListenAddress == "::1" || e.addr == "127.0.0.1" {
 					existing.ListenAddress = e.addr
 				}
 			} else {
@@ -205,11 +208,8 @@ func scanLocalhostListeningPorts() []guestPortInfo {
 	return out
 }
 
-// classifyLocalhostAddr returns (humanAddr, true) iff the bound socket listens on localhost
-// (`127.0.0.1`, `0.0.0.0`, `::1`, `::`, or `::ffff:127.0.0.1`).
-// Specifically rejects non-127.0.0.1 loopback stubs (`127.0.0.53`, `127.0.0.54`, `127.0.53.1`)
-// and interface-specific IPs (e.g. `192.168.64.2`).
-func classifyLocalhostAddr(hexAddr string, isIPv6 bool) (string, bool) {
+// decodeProcAddr decodes ANY IPv4 or IPv6 hex address from `/proc/net/tcp{,6}` into canonical string form.
+func decodeProcAddr(hexAddr string, isIPv6 bool) (string, bool) {
 	if !isIPv6 {
 		if len(hexAddr) != 8 {
 			return "", false
@@ -220,14 +220,7 @@ func classifyLocalhostAddr(hexAddr string, isIPv6 bool) (string, bool) {
 		}
 		var ip [4]byte
 		binary.LittleEndian.PutUint32(ip[:], uint32(word))
-		nip := net.IP(ip[:])
-		if nip.Equal(net.IPv4(127, 0, 0, 1)) {
-			return "127.0.0.1", true
-		}
-		if nip.Equal(net.IPv4zero) {
-			return "0.0.0.0", true
-		}
-		return "", false
+		return net.IP(ip[:]).String(), true
 	}
 
 	if len(hexAddr) != 32 {
@@ -242,16 +235,10 @@ func classifyLocalhostAddr(hexAddr string, isIPv6 bool) (string, bool) {
 		binary.LittleEndian.PutUint32(ip[i*4:(i+1)*4], uint32(word))
 	}
 	nip := net.IP(ip[:])
-	if nip.Equal(net.IPv6loopback) {
-		return "::1", true
+	if v4 := nip.To4(); v4 != nil {
+		return v4.String(), true
 	}
-	if nip.Equal(net.IPv6unspecified) {
-		return "::", true
-	}
-	if nip.Equal(net.IPv4(127, 0, 0, 1)) {
-		return "127.0.0.1", true
-	}
-	return "", false
+	return nip.String(), true
 }
 
 type socketOwner struct {
@@ -313,7 +300,6 @@ func resolveSocketInodes(needed map[string]bool) map[string]socketOwner {
 // detectGuestNATNetwork returns the guest's primary non-loopback IPv4 address (e.g. 192.168.64.2)
 // and default gateway IP (e.g. 192.168.64.1) from Go net interfaces and `/proc/net/route`.
 func detectGuestNATNetwork() (guestIP string, gatewayIP string) {
-	// Parse default gateway from /proc/net/route
 	var defaultIface string
 	if f, err := os.Open("/proc/net/route"); err == nil {
 		sc := bufio.NewScanner(f)
@@ -361,7 +347,6 @@ func detectGuestNATNetwork() (guestIP string, gatewayIP string) {
 			}
 		}
 	}
-	// Fallback: any non-loopback IPv4
 	for _, iface := range ifaces {
 		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
 			continue
@@ -403,29 +388,72 @@ func servePortForwardVSOCK() {
 func handlePortForwardClient(vsockFD int) {
 	defer syscall.Close(vsockFD)
 
-	// Read 3-byte connect header: [addrFamily (1 = 127.0.0.1, 4 = ::1) | portHi | portLo]
-	var hdr [3]byte
-	if err := fdReadExact(vsockFD, hdr[:]); err != nil {
+	// Protocol:
+	//   addrType == 1: [0x01 | portHi | portLo] -> dial 127.0.0.1:<port> (fallback ::1, guestIP)
+	//   addrType == 4: [0x04 | portHi | portLo] -> dial [::1]:<port> (fallback 127.0.0.1, guestIP)
+	//   addrType == 5: [0x05 | ipLen(1) | ipASCII(ipLen) | portHi | portLo] -> dial exact bound IP first!
+	var typeBuf [1]byte
+	if err := fdReadExact(vsockFD, typeBuf[:]); err != nil {
 		return
 	}
-	addrFamily := hdr[0]
-	port := binary.BigEndian.Uint16(hdr[1:3])
+	addrType := typeBuf[0]
+
+	var explicitIP string
+	if addrType == 5 {
+		var lenBuf [1]byte
+		if err := fdReadExact(vsockFD, lenBuf[:]); err != nil {
+			return
+		}
+		ipLen := int(lenBuf[0])
+		if ipLen > 0 && ipLen <= 64 {
+			ipBytes := make([]byte, ipLen)
+			if err := fdReadExact(vsockFD, ipBytes); err != nil {
+				return
+			}
+			explicitIP = string(ipBytes)
+		}
+	} else if addrType != 1 && addrType != 4 {
+		_ = fdWriteAll(vsockFD, []byte{0x01})
+		return
+	}
+
+	var portBuf [2]byte
+	if err := fdReadExact(vsockFD, portBuf[:]); err != nil {
+		return
+	}
+	port := binary.BigEndian.Uint16(portBuf[:])
 	if port == 0 {
 		_ = fdWriteAll(vsockFD, []byte{0x01})
 		return
 	}
 
+	portStr := strconv.Itoa(int(port))
 	var targets []string
-	if addrFamily == 4 {
-		targets = []string{
-			fmt.Sprintf("[::1]:%d", port),
-			fmt.Sprintf("127.0.0.1:%d", port),
+	addTarget := func(host string) {
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			return
 		}
+		addr := net.JoinHostPort(host, portStr)
+		for _, t := range targets {
+			if t == addr {
+				return
+			}
+		}
+		targets = append(targets, addr)
+	}
+
+	if explicitIP != "" {
+		addTarget(explicitIP)
+	}
+	if addrType == 4 {
+		addTarget("::1")
+		addTarget("127.0.0.1")
 	} else {
-		targets = []string{
-			fmt.Sprintf("127.0.0.1:%d", port),
-			fmt.Sprintf("[::1]:%d", port),
-		}
+		addTarget("127.0.0.1")
+		addTarget("::1")
+	}
+	if gIP, _ := detectGuestNATNetwork(); gIP != "" {
+		addTarget(gIP)
 	}
 
 	var conn net.Conn

@@ -215,18 +215,18 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             let hint = NSMenuItem(
                 title: snap.vmState == .paused
                     ? "Linux VM is paused — resume to detect listening ports"
-                    : "Start Linux VM to detect listening 127.0.0.1 ports",
+                    : "Start Linux VM to detect listening ports",
                 action: nil,
                 keyEquivalent: ""
             )
             hint.isEnabled = false
             portsMenu.addItem(hint)
         } else if linuxPorts.isEmpty {
-            let empty = NSMenuItem(title: "No Linux localhost (127.0.0.1) ports listening", action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: "No Linux ports currently listening", action: nil, keyEquivalent: "")
             empty.isEnabled = false
             portsMenu.addItem(empty)
         } else {
-            let hint = NSMenuItem(title: "Click a Linux 127.0.0.1 port to forward to macOS localhost / stop:", action: nil, keyEquivalent: "")
+            let hint = NSMenuItem(title: "Click a Linux port to forward to macOS localhost / stop:", action: nil, keyEquivalent: "")
             hint.isEnabled = false
             portsMenu.addItem(hint)
             portsMenu.addItem(.separator())

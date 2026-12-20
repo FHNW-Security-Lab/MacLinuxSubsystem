@@ -367,6 +367,7 @@ public struct MLTControlRequest: Codable, Sendable {
     public var guestPort: UInt16?
     public var hostPort: UInt16?
     public var hostBindAddress: String?
+    public var autoOffset: Bool?
     public var configKey: String?
     public var configValue: String?
 
@@ -383,6 +384,7 @@ public struct MLTControlRequest: Codable, Sendable {
         guestPort: UInt16? = nil,
         hostPort: UInt16? = nil,
         hostBindAddress: String? = nil,
+        autoOffset: Bool? = nil,
         configKey: String? = nil,
         configValue: String? = nil
     ) {
@@ -398,6 +400,7 @@ public struct MLTControlRequest: Codable, Sendable {
         self.guestPort = guestPort
         self.hostPort = hostPort
         self.hostBindAddress = hostBindAddress
+        self.autoOffset = autoOffset
         self.configKey = configKey
         self.configValue = configValue
     }

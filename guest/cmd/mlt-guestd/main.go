@@ -238,9 +238,16 @@ func main() {
 				}
 
 			case "ports_scan":
-				ports := scanLocalhostListeningPorts()
+				ports := scanAllListeningPorts()
 				gIP, gwIP := detectGuestNATNetwork()
 				pushPorts(ports, gIP, gwIP)
+
+			case "set_port_watch":
+				enabled := false
+				if msg.AutoForwardPorts != nil {
+					enabled = *msg.AutoForwardPorts
+				}
+				setAutoWatchPorts(enabled, pushPorts)
 
 			case "sync_apps":
 				go pushApps()

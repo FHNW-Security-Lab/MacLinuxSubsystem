@@ -23,7 +23,7 @@ public protocol HostIPCDelegate: AnyObject {
     func syncZshNowSync() throws -> String
     func reloadSharedFoldersFromDisk() -> String
     func listLinuxPorts(refresh: Bool) -> [MLTLinuxPortInfo]
-    func forwardLinuxPort(guestPort: UInt16, hostPort: UInt16?, hostBind: String) throws -> String
+    func forwardLinuxPort(guestPort: UInt16, hostPort: UInt16?, hostBind: String, autoOffset: Bool) throws -> String
     func unforwardLinuxPort(guestPort: UInt16) -> String
     func stopAllLinuxPortForwards() -> String
     func reloadCustomPortForwardsFromDisk() -> String
@@ -296,7 +296,8 @@ public final class HostIPCServer: @unchecked Sendable {
                 let msg = try delegate.forwardLinuxPort(
                     guestPort: gPort,
                     hostPort: req.hostPort,
-                    hostBind: req.hostBindAddress ?? "127.0.0.1"
+                    hostBind: req.hostBindAddress ?? "127.0.0.1",
+                    autoOffset: req.autoOffset ?? false
                 )
                 return MLTControlResponse(ok: true, message: msg, ports: delegate.listLinuxPorts(refresh: false))
             } catch {

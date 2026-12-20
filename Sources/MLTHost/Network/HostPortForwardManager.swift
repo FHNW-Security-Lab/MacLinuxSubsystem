@@ -3,15 +3,55 @@ import Darwin
 import Virtualization
 import MLTShared
 
+public enum HostPortForwardError: Error, LocalizedError, Equatable {
+    case portInUseOnMacOS(requestedPort: UInt16, suggestedPort: UInt16?)
+    case privilegedPortOnMacOS(requestedPort: UInt16, suggestedPort: UInt16?)
+    case bindFailed(port: UInt16, reason: String)
+
+    public var suggestedPort: UInt16? {
+        switch self {
+        case .portInUseOnMacOS(_, let s), .privilegedPortOnMacOS(_, let s):
+            return s
+        case .bindFailed:
+            return nil
+        }
+    }
+
+    public var requestedPort: UInt16 {
+        switch self {
+        case .portInUseOnMacOS(let p, _), .privilegedPortOnMacOS(let p, _), .bindFailed(let p, _):
+            return p
+        }
+    }
+
+    public var errorDescription: String? {
+        switch self {
+        case .portInUseOnMacOS(let req, let sug):
+            if let sug {
+                return "Port \(req) is already in use on macOS. Try +\(Int(sug) - Int(req)): localhost:\(sug) (e.g., `mls ports forward \(req) --host-port \(sug)` or `--auto-offset`)."
+            }
+            return "Port \(req) is already in use on macOS."
+        case .privilegedPortOnMacOS(let req, let sug):
+            if let sug {
+                return "Port \(req) is privileged (< 1024) on macOS. Try localhost:\(sug) instead (e.g., `mls ports forward \(req) --host-port \(sug)`)."
+            }
+            return "Port \(req) is privileged (< 1024) on macOS."
+        case .bindFailed(let p, let reason):
+            return "Could not bind macOS port \(p): \(reason)"
+        }
+    }
+}
+
 /// Manages Host (macOS) -> Guest (Linux) TCP port forwarding over Virtio-VSOCK (Port 5006):
 /// - Zero idle CPU (event-driven `DispatchSourceRead` / kqueue listeners).
 /// - VPN-proof (traffic traverses Virtio-VSOCK directly, never blocked by macOS VPN routes or firewall).
-/// - Dual-stack macOS `localhost` listeners (127.0.0.1 + best-effort ::1) so `localhost:<port>` connects instantly.
-/// - Supports opt-in per-port toggling (default, like USB Devices), optional WSL2-style Auto-Forward,
-///   and persistent custom NAT rules (`hostBind:hostPort -> guestPort`).
+/// - Works for ANY Linux listening port & bind IP (127.0.0.1, 0.0.0.0, NAT IP, Docker/LAN IP, ::1, ::).
+/// - Detects macOS port conflicts (including 0.0.0.0 / [::] listeners) and offers `+1` automatically.
+/// - Automatically removes forwarding as soon as the Linux process frees the port.
 public final class HostPortForwardManager: @unchecked Sendable {
     public var onPortsChanged: (() -> Void)?
     public var onTrafficActivity: (() -> Void)?
+    public var onWatchNeedChanged: ((Bool) -> Void)?
     public var dialGuestVSOCK: (() throws -> VZVirtioSocketConnection)?
 
     private final class BoundListener {
@@ -19,6 +59,7 @@ public final class HostPortForwardManager: @unchecked Sendable {
         let hostBind: String
         let hostPort: UInt16
         let guestPort: UInt16
+        let guestTargetIP: String?
         let preferIPv6Guest: Bool
         let isAuto: Bool
         let isCustomRule: Bool
@@ -30,6 +71,7 @@ public final class HostPortForwardManager: @unchecked Sendable {
             hostBind: String,
             hostPort: UInt16,
             guestPort: UInt16,
+            guestTargetIP: String?,
             preferIPv6Guest: Bool,
             isAuto: Bool,
             isCustomRule: Bool
@@ -38,6 +80,7 @@ public final class HostPortForwardManager: @unchecked Sendable {
             self.hostBind = hostBind
             self.hostPort = hostPort
             self.guestPort = guestPort
+            self.guestTargetIP = guestTargetIP
             self.preferIPv6Guest = preferIPv6Guest
             self.isAuto = isAuto
             self.isCustomRule = isCustomRule
@@ -69,6 +112,7 @@ public final class HostPortForwardManager: @unchecked Sendable {
     private var guestIP: String?
     private var hostGatewayIP: String?
     private var lastActivityNote: TimeInterval = 0
+    private var lastReportedWatchNeed: Bool = false
 
     public init() {}
 
@@ -77,6 +121,28 @@ public final class HostPortForwardManager: @unchecked Sendable {
     }
 
     // MARK: - Snapshots & Status
+
+    public var needsActivePortWatch: Bool {
+        lock.withLock { computeWatchNeedLocked() }
+    }
+
+    private func computeWatchNeedLocked() -> Bool {
+        if autoForwardEnabled { return true }
+        return activeListeners.values.contains { !$0.isCustomRule }
+    }
+
+    private func emitWatchNeedIfChanged(_ needed: Bool) {
+        let shouldFire: Bool = lock.withLock {
+            if lastReportedWatchNeed != needed {
+                lastReportedWatchNeed = needed
+                return true
+            }
+            return false
+        }
+        if shouldFire {
+            onWatchNeedChanged?(needed)
+        }
+    }
 
     public func networkAddresses() -> (guestIP: String?, hostGatewayIP: String?) {
         lock.withLock { (guestIP, hostGatewayIP) }
@@ -102,8 +168,7 @@ public final class HostPortForwardManager: @unchecked Sendable {
 
     public func counts() -> (forwarded: Int, listening: Int) {
         lock.withLock {
-            let activeCount = activeListeners.count
-            return (activeCount, discoveredPorts.count)
+            (activeListeners.count, discoveredPorts.count)
         }
     }
 
@@ -118,12 +183,11 @@ public final class HostPortForwardManager: @unchecked Sendable {
     // MARK: - Config & Guest Updates
 
     public func updateConfig(autoForward: Bool, customRules: [MLTCustomPortForward], vmProvisioned: Bool) {
-        let changed: Bool = lock.withLock {
+        let watchNeed: Bool = lock.withLock {
             let wasAuto = self.autoForwardEnabled
             self.autoForwardEnabled = autoForward
             self.customRules = customRules
             if !autoForward && wasAuto {
-                // Stop auto-forwarded listeners that were not manually enabled
                 let toStop = activeListeners.values.filter { $0.isAuto && !manualForwardedPorts.keys.contains($0.guestPort) }
                 for l in toStop {
                     l.stop()
@@ -135,38 +199,41 @@ public final class HostPortForwardManager: @unchecked Sendable {
             if autoForward {
                 reconcileDynamicPortsLocked()
             }
-            return true
+            return computeWatchNeedLocked()
         }
-        if changed {
-            onPortsChanged?()
-        }
+        emitWatchNeedIfChanged(watchNeed)
+        onPortsChanged?()
     }
 
     public func updateDiscoveredPorts(_ rawPorts: [MLTLinuxPortInfo], guestIP: String?, hostGatewayIP: String?) {
-        lock.withLock {
+        let watchNeed: Bool = lock.withLock {
             if let g = guestIP, !g.isEmpty { self.guestIP = g }
             if let gw = hostGatewayIP, !gw.isEmpty { self.hostGatewayIP = gw }
             self.discoveredPorts = rawPorts.sorted { $0.port < $1.port }
             reconcileDynamicPortsLocked()
+            return computeWatchNeedLocked()
         }
+        emitWatchNeedIfChanged(watchNeed)
         onPortsChanged?()
     }
 
     public func handleVMStopped() {
-        lock.withLock {
+        let watchNeed: Bool = lock.withLock {
             self.discoveredPorts = []
             self.guestIP = nil
             self.hostGatewayIP = nil
             self.suppressedAutoPorts.removeAll()
             self.portErrors.removeAll()
-            // Close all dynamic (non-custom-rule) listeners when VM stops
             let dynamicKeys = activeListeners.values.filter { !$0.isCustomRule }.map { $0.key }
             for k in dynamicKeys {
                 activeListeners[k]?.stop()
                 activeListeners.removeValue(forKey: k)
             }
             manualForwardedPorts.removeAll()
+            lastReportedWatchNeed = false
+            return false
         }
+        _ = watchNeed
         onPortsChanged?()
     }
 
@@ -180,60 +247,203 @@ public final class HostPortForwardManager: @unchecked Sendable {
             suppressedAutoPorts.removeAll()
             portErrors.removeAll()
             ruleErrors.removeAll()
+            lastReportedWatchNeed = false
         }
         onPortsChanged?()
+    }
+
+    // MARK: - macOS Port Availability & +1 Suggestion
+
+    private enum PortAvailability: Equatable {
+        case free
+        case inUse
+        case privileged
+        case otherError(Int32)
+    }
+
+    /// Probes macOS TCP port availability with `SO_REUSEADDR` across 0.0.0.0, 127.0.0.1, [::], and [::1].
+    /// Catches active listeners on ANY interface (including wildcard 0.0.0.0 / [::]) without false positives
+    /// from `TIME_WAIT` sockets and without opening any TCP connection to existing servers.
+    private static func probeMacOSPortAvailability(_ port: UInt16) -> PortAvailability {
+        if port == 0 { return .otherError(EINVAL) }
+
+        func tryBindV4(_ ip: String) -> Int32 {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return errno }
+            defer { Darwin.close(fd) }
+            var one: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+            var sin = sockaddr_in()
+            sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            sin.sin_family = sa_family_t(AF_INET)
+            sin.sin_port = port.bigEndian
+            if ip == "0.0.0.0" {
+                sin.sin_addr.s_addr = INADDR_ANY.bigEndian
+            } else {
+                inet_pton(AF_INET, ip, &sin.sin_addr)
+            }
+            let rc = withUnsafePointer(to: &sin) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            return rc == 0 ? 0 : errno
+        }
+
+        func tryBindV6(_ ip: String) -> Int32 {
+            let fd = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
+            guard fd >= 0 else { return 0 } // IPv6 unavailable -> ignore
+            defer { Darwin.close(fd) }
+            var one: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
+            var sin6 = sockaddr_in6()
+            sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            sin6.sin6_family = sa_family_t(AF_INET6)
+            sin6.sin6_port = port.bigEndian
+            if ip == "::" {
+                sin6.sin6_addr = in6addr_any
+            } else {
+                inet_pton(AF_INET6, ip, &sin6.sin6_addr)
+            }
+            let rc = withUnsafePointer(to: &sin6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            return rc == 0 ? 0 : errno
+        }
+
+        for err in [tryBindV4("0.0.0.0"), tryBindV4("127.0.0.1"), tryBindV6("::"), tryBindV6("::1")] {
+            if err == 0 { continue }
+            if err == EADDRINUSE { return .inUse }
+            if err == EACCES { return .privileged }
+            if err == EAFNOSUPPORT || err == EADDRNOTAVAIL { continue }
+            return .otherError(err)
+        }
+        return .free
+    }
+
+    private func findNextAvailablePortLocked(forRequested requestedPort: UInt16, privileged: Bool) -> UInt16? {
+        let usedByUs = Set(activeListeners.values.map { $0.hostPort })
+        let startPort: Int
+        if privileged || requestedPort < 1024 {
+            startPort = Int(requestedPort) + 8000
+        } else {
+            startPort = Int(requestedPort) + 1
+        }
+        for offset in 0..<200 {
+            let candInt = startPort + offset
+            if candInt > 65535 { break }
+            let cand = UInt16(candInt)
+            if usedByUs.contains(cand) { continue }
+            if Self.probeMacOSPortAvailability(cand) == .free {
+                return cand
+            }
+        }
+        return nil
     }
 
     // MARK: - User Actions (Forward / Unforward / Stop All)
 
     @discardableResult
-    public func forwardPort(guestPort: UInt16, hostPort: UInt16? = nil, hostBind: String = "127.0.0.1") throws -> String {
-        let targetHostPort = hostPort ?? guestPort
+    public func forwardPort(
+        guestPort: UInt16,
+        hostPort: UInt16? = nil,
+        hostBind: String = "127.0.0.1",
+        autoOffsetIfBusy: Bool = false
+    ) throws -> String {
+        let requestedHostPort = hostPort ?? guestPort
         let cleanBind = (hostBind == "0.0.0.0") ? "0.0.0.0" : "127.0.0.1"
         let key = "dyn:\(guestPort)"
 
-        let resultMsg: String = try lock.withLock {
+        let (resultMsg, watchNeed): (String, Bool) = try lock.withLock {
             suppressedAutoPorts.remove(guestPort)
             portErrors.removeValue(forKey: guestPort)
 
-            // If already forwarded with identical hostBind & hostPort, nothing to rebind
             if let existing = activeListeners[key],
-               existing.hostPort == targetHostPort && existing.hostBind == cleanBind {
-                manualForwardedPorts[guestPort] = (targetHostPort, cleanBind)
-                return "Port :\(guestPort) already forwarded to \(cleanBind):\(targetHostPort)"
+               existing.hostPort == requestedHostPort && existing.hostBind == cleanBind {
+                manualForwardedPorts[guestPort] = (requestedHostPort, cleanBind)
+                return ("Port :\(guestPort) already forwarded to \(cleanBind):\(requestedHostPort)", computeWatchNeedLocked())
             }
             if let existing = activeListeners[key] {
                 existing.stop()
                 activeListeners.removeValue(forKey: key)
             }
 
-            let preferIPv6 = discoveredPorts.first(where: { $0.port == guestPort }).map { !$0.ipv4 && $0.ipv6 } ?? false
+            let targetHostPort = try resolveHostPortLocked(
+                requested: requestedHostPort,
+                autoOffsetIfBusy: autoOffsetIfBusy
+            )
+
+            let info = discoveredPorts.first(where: { $0.port == guestPort })
+            let preferIPv6 = info.map { !$0.ipv4 && $0.ipv6 } ?? false
+            let explicitTargetIP = Self.explicitGuestTargetIP(from: info)
+
             do {
                 let listener = try createAndStartListener(
                     key: key,
                     hostBind: cleanBind,
                     hostPort: targetHostPort,
                     guestPort: guestPort,
+                    guestTargetIP: explicitTargetIP,
                     preferIPv6Guest: preferIPv6,
                     isAuto: false,
                     isCustomRule: false
                 )
                 activeListeners[key] = listener
                 manualForwardedPorts[guestPort] = (targetHostPort, cleanBind)
-                MLTLogger.shared.log("Port forward active: macOS \(cleanBind):\(targetHostPort) -> Linux :\(guestPort)")
-                return "Forwarding macOS \(cleanBind == "127.0.0.1" ? "localhost" : cleanBind):\(targetHostPort) → Linux :\(guestPort)"
+                MLTLogger.shared.log("Port forward active: macOS \(cleanBind):\(targetHostPort) -> Linux \(explicitTargetIP ?? "127.0.0.1"):\(guestPort)")
+                let hostLabel = cleanBind == "127.0.0.1" ? "localhost" : cleanBind
+                let msg = targetHostPort != guestPort
+                    ? "Forwarding macOS \(hostLabel):\(targetHostPort) → Linux :\(guestPort)"
+                    : "Forwarding macOS \(hostLabel):\(targetHostPort) → Linux :\(guestPort)"
+                return (msg, computeWatchNeedLocked())
             } catch {
                 portErrors[guestPort] = error.localizedDescription
                 throw error
             }
         }
+        emitWatchNeedIfChanged(watchNeed)
         onPortsChanged?()
         return resultMsg
     }
 
+    private func resolveHostPortLocked(requested: UInt16, autoOffsetIfBusy: Bool) throws -> UInt16 {
+        let alreadyOwnedByUs = activeListeners.values.contains { $0.hostPort == requested }
+        let avail: PortAvailability = alreadyOwnedByUs ? .inUse : Self.probeMacOSPortAvailability(requested)
+
+        switch avail {
+        case .free:
+            return requested
+        case .inUse:
+            let suggested = findNextAvailablePortLocked(forRequested: requested, privileged: false)
+            if autoOffsetIfBusy, let suggested {
+                return suggested
+            }
+            throw HostPortForwardError.portInUseOnMacOS(requestedPort: requested, suggestedPort: suggested)
+        case .privileged:
+            let suggested = findNextAvailablePortLocked(forRequested: requested, privileged: true)
+            if autoOffsetIfBusy, let suggested {
+                return suggested
+            }
+            throw HostPortForwardError.privilegedPortOnMacOS(requestedPort: requested, suggestedPort: suggested)
+        case .otherError(let err):
+            throw HostPortForwardError.bindFailed(port: requested, reason: String(cString: strerror(err)))
+        }
+    }
+
+    private static func explicitGuestTargetIP(from info: MLTLinuxPortInfo?) -> String? {
+        guard let addr = info?.listenAddress, !addr.isEmpty else { return nil }
+        if addr == "127.0.0.1" || addr == "0.0.0.0" || addr == "::1" || addr == "::" {
+            return nil
+        }
+        return addr
+    }
+
     @discardableResult
     public func unforwardPort(guestPort: UInt16) -> String {
-        let msg: String = lock.withLock {
+        let (msg, watchNeed): (String, Bool) = lock.withLock {
             manualForwardedPorts.removeValue(forKey: guestPort)
             portErrors.removeValue(forKey: guestPort)
             if autoForwardEnabled {
@@ -243,10 +453,11 @@ public final class HostPortForwardManager: @unchecked Sendable {
             if let existing = activeListeners.removeValue(forKey: key) {
                 existing.stop()
                 MLTLogger.shared.log("Stopped port forward: macOS \(existing.hostBind):\(existing.hostPort) -> Linux :\(guestPort)")
-                return "Stopped forwarding Linux port :\(guestPort)"
+                return ("Stopped forwarding Linux port :\(guestPort)", computeWatchNeedLocked())
             }
-            return "Port :\(guestPort) is not dynamically forwarded"
+            return ("Port :\(guestPort) is not dynamically forwarded", computeWatchNeedLocked())
         }
+        emitWatchNeedIfChanged(watchNeed)
         onPortsChanged?()
         return msg
     }
@@ -264,12 +475,12 @@ public final class HostPortForwardManager: @unchecked Sendable {
         if let customHost = state.customHostPort {
             return "Linux :\(info.port) is already forwarded via custom NAT rule (:\(customHost)) — manage it under Persistent Custom NAT Rules in Settings."
         }
-        return try forwardPort(guestPort: info.port, hostPort: info.port, hostBind: "127.0.0.1")
+        return try forwardPort(guestPort: info.port, hostPort: info.port, hostBind: "127.0.0.1", autoOffsetIfBusy: false)
     }
 
     @discardableResult
     public func stopAllDynamicForwards() -> String {
-        let count: Int = lock.withLock {
+        let (count, watchNeed): (Int, Bool) = lock.withLock {
             let dyn = activeListeners.values.filter { !$0.isCustomRule }
             for l in dyn {
                 l.stop()
@@ -280,8 +491,9 @@ public final class HostPortForwardManager: @unchecked Sendable {
             }
             manualForwardedPorts.removeAll()
             portErrors.removeAll()
-            return dyn.count
+            return (dyn.count, computeWatchNeedLocked())
         }
+        emitWatchNeedIfChanged(watchNeed)
         onPortsChanged?()
         return count == 0
             ? "No active dynamic port forwards to stop"
@@ -319,25 +531,6 @@ public final class HostPortForwardManager: @unchecked Sendable {
             result.append(item)
         }
 
-        // Also include any manually forwarded port even if it hasn't started listening yet
-        for (gPort, spec) in manualForwardedPorts where !seenGuestPorts.contains(gPort) {
-            if let dyn = activeListeners["dyn:\(gPort)"] {
-                result.append(MLTLinuxPortInfo(
-                    port: gPort,
-                    listenAddress: "127.0.0.1",
-                    ipv4: true,
-                    ipv6: false,
-                    processName: "manual forward",
-                    pid: 0,
-                    isForwarded: true,
-                    hostPort: dyn.hostPort,
-                    hostBindAddress: spec.hostBind,
-                    isAutoForwarded: false,
-                    lastError: nil
-                ))
-            }
-        }
-
         return result.sorted { $0.port < $1.port }
     }
 
@@ -347,13 +540,15 @@ public final class HostPortForwardManager: @unchecked Sendable {
         // Clean up suppressed entries for ports that are no longer listening
         suppressedAutoPorts = suppressedAutoPorts.intersection(listeningSet)
 
-        // Stop auto-forwarded listeners whose Linux service exited (frees macOS port immediately)
+        // IMPORTANT: When ANY Linux listening port is freed (whether manually forwarded OR auto-forwarded),
+        // immediately remove its dynamic macOS port forward and free the macOS port!
         for (key, listener) in Array(activeListeners) where !listener.isCustomRule {
-            if !listeningSet.contains(listener.guestPort) && listener.isAuto {
+            if !listeningSet.contains(listener.guestPort) {
                 listener.stop()
                 activeListeners.removeValue(forKey: key)
+                manualForwardedPorts.removeValue(forKey: listener.guestPort)
                 portErrors.removeValue(forKey: listener.guestPort)
-                MLTLogger.shared.log("Auto-closed forward for exited Linux port :\(listener.guestPort)")
+                MLTLogger.shared.log("Removed port forward for freed Linux port :\(listener.guestPort) (freed macOS :\(listener.hostPort))")
             }
         }
 
@@ -366,26 +561,28 @@ public final class HostPortForwardManager: @unchecked Sendable {
 
         for info in discoveredPorts {
             let p = info.port
+            if p < 1024 { continue } // Don't auto-grab privileged system ports like :22 unless manually toggled
             if suppressedAutoPorts.contains(p) { continue }
             if activeListeners["dyn:\(p)"] != nil { continue }
-            // Skip if an active custom rule already forwards this guest port or occupies this host port
-            if activeListeners.values.contains(where: { $0.guestPort == p || $0.hostPort == p }) {
-                continue
-            }
+            if activeListeners.values.contains(where: { $0.guestPort == p }) { continue }
+
             let preferIPv6 = !info.ipv4 && info.ipv6
+            let explicitTargetIP = Self.explicitGuestTargetIP(from: info)
             do {
+                let targetHostPort = try resolveHostPortLocked(requested: p, autoOffsetIfBusy: true)
                 let listener = try createAndStartListener(
                     key: "dyn:\(p)",
                     hostBind: "127.0.0.1",
-                    hostPort: p,
+                    hostPort: targetHostPort,
                     guestPort: p,
+                    guestTargetIP: explicitTargetIP,
                     preferIPv6Guest: preferIPv6,
                     isAuto: true,
                     isCustomRule: false
                 )
                 activeListeners[listener.key] = listener
                 portErrors.removeValue(forKey: p)
-                MLTLogger.shared.log("Auto-forwarded Linux port :\(p) (\(info.displayProcess)) -> macOS localhost:\(p)")
+                MLTLogger.shared.log("Auto-forwarded Linux :\(p) (\(info.displayProcess)) -> macOS localhost:\(targetHostPort)")
             } catch {
                 portErrors[p] = error.localizedDescription
             }
@@ -396,7 +593,6 @@ public final class HostPortForwardManager: @unchecked Sendable {
         let desired = vmProvisioned ? customRules.filter { $0.enabled && $0.hostPort > 0 && $0.guestPort > 0 } : []
         let desiredByKey = Dictionary(uniqueKeysWithValues: desired.map { ("rule:\($0.id)", $0) })
 
-        // Stop removed, disabled, or modified rules
         for (key, listener) in Array(activeListeners) where listener.isCustomRule {
             guard let rule = desiredByKey[key],
                   rule.hostPort == listener.hostPort,
@@ -410,16 +606,17 @@ public final class HostPortForwardManager: @unchecked Sendable {
 
         ruleErrors.removeAll()
 
-        // Start newly enabled custom rules
         for (key, rule) in desiredByKey {
             if activeListeners[key] != nil { continue }
             let cleanBind = (rule.hostBind == "0.0.0.0") ? "0.0.0.0" : "127.0.0.1"
             do {
+                _ = try resolveHostPortLocked(requested: rule.hostPort, autoOffsetIfBusy: false)
                 let listener = try createAndStartListener(
                     key: key,
                     hostBind: cleanBind,
                     hostPort: rule.hostPort,
                     guestPort: rule.guestPort,
+                    guestTargetIP: nil,
                     preferIPv6Guest: false,
                     isAuto: false,
                     isCustomRule: true
@@ -440,13 +637,12 @@ public final class HostPortForwardManager: @unchecked Sendable {
         hostBind: String,
         hostPort: UInt16,
         guestPort: UInt16,
+        guestTargetIP: String?,
         preferIPv6Guest: Bool,
         isAuto: Bool,
         isCustomRule: Bool
     ) throws -> BoundListener {
         let v4FD = try bindTCPv4(host: hostBind, port: hostPort)
-        // Best-effort IPv6 dual-stack companion socket (`::1` for 127.0.0.1, `::` for 0.0.0.0)
-        // so `curl http://localhost:<port>` connects immediately on ::1 without Happy Eyeballs delay!
         let v6Bind = (hostBind == "0.0.0.0") ? "::" : "::1"
         let v6FD = try? bindTCPv6(host: v6Bind, port: hostPort)
 
@@ -455,6 +651,7 @@ public final class HostPortForwardManager: @unchecked Sendable {
             hostBind: hostBind,
             hostPort: hostPort,
             guestPort: guestPort,
+            guestTargetIP: guestTargetIP,
             preferIPv6Guest: preferIPv6Guest,
             isAuto: isAuto,
             isCustomRule: isCustomRule
@@ -477,11 +674,12 @@ public final class HostPortForwardManager: @unchecked Sendable {
                     }
                     if clientFD < 0 {
                         if errno == EINTR { continue }
-                        break // EAGAIN / EWOULDBLOCK
+                        break
                     }
                     self.handleAcceptedClient(
                         clientFD: clientFD,
                         guestPort: guestPort,
+                        guestTargetIP: guestTargetIP,
                         preferIPv6Guest: preferIPv6Guest
                     )
                 }
@@ -499,7 +697,7 @@ public final class HostPortForwardManager: @unchecked Sendable {
     private func bindTCPv4(host: String, port: UInt16) throws -> Int32 {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            throw makeBindError(port: port, err: errno)
+            throw HostPortForwardError.bindFailed(port: port, reason: String(cString: strerror(errno)))
         }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -524,12 +722,12 @@ public final class HostPortForwardManager: @unchecked Sendable {
         if bindRC != 0 {
             let err = errno
             Darwin.close(fd)
-            throw makeBindError(port: port, err: err)
+            throw HostPortForwardError.bindFailed(port: port, reason: String(cString: strerror(err)))
         }
         if Darwin.listen(fd, 128) != 0 {
             let err = errno
             Darwin.close(fd)
-            throw makeBindError(port: port, err: err)
+            throw HostPortForwardError.bindFailed(port: port, reason: String(cString: strerror(err)))
         }
         let flags = fcntl(fd, F_GETFL, 0)
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
@@ -539,7 +737,7 @@ public final class HostPortForwardManager: @unchecked Sendable {
     private func bindTCPv6(host: String, port: UInt16) throws -> Int32 {
         let fd = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            throw makeBindError(port: port, err: errno)
+            throw HostPortForwardError.bindFailed(port: port, reason: String(cString: strerror(errno)))
         }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -565,29 +763,16 @@ public final class HostPortForwardManager: @unchecked Sendable {
         if bindRC != 0 {
             let err = errno
             Darwin.close(fd)
-            throw makeBindError(port: port, err: err)
+            throw HostPortForwardError.bindFailed(port: port, reason: String(cString: strerror(err)))
         }
         if Darwin.listen(fd, 128) != 0 {
             let err = errno
             Darwin.close(fd)
-            throw makeBindError(port: port, err: err)
+            throw HostPortForwardError.bindFailed(port: port, reason: String(cString: strerror(err)))
         }
         let flags = fcntl(fd, F_GETFL, 0)
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         return fd
-    }
-
-    private func makeBindError(port: UInt16, err: Int32) -> NSError {
-        let msg: String
-        switch err {
-        case EADDRINUSE:
-            msg = "Port \(port) is already in use on macOS."
-        case EACCES:
-            msg = "Port \(port) is privileged (< 1024) on macOS. Add a custom NAT rule in Settings (e.g., localhost:\(Int(port) + 8000) → Linux :\(port))."
-        default:
-            msg = "Could not bind macOS port \(port): \(String(cString: strerror(err)))"
-        }
-        return NSError(domain: "mlt.portfwd", code: Int(err), userInfo: [NSLocalizedDescriptionKey: msg])
     }
 
     private func noteActivityThrottled() {
@@ -604,7 +789,12 @@ public final class HostPortForwardManager: @unchecked Sendable {
         }
     }
 
-    private func handleAcceptedClient(clientFD: Int32, guestPort: UInt16, preferIPv6Guest: Bool) {
+    private func handleAcceptedClient(
+        clientFD: Int32,
+        guestPort: UInt16,
+        guestTargetIP: String?,
+        preferIPv6Guest: Bool
+    ) {
         var one: Int32 = 1
         setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -630,17 +820,24 @@ public final class HostPortForwardManager: @unchecked Sendable {
                 var nosig: Int32 = 1
                 setsockopt(vsockFD, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
 
-                // Send 3-byte connect header: [addrFamily(1=127.0.0.1, 4=::1) | portHi | portLo]
-                let familyByte: UInt8 = preferIPv6Guest ? 4 : 1
-                let hdr = Data([familyByte, UInt8((guestPort >> 8) & 0xFF), UInt8(guestPort & 0xFF)])
+                var hdr = Data()
+                if let ip = guestTargetIP, let ipData = ip.data(using: .utf8), ipData.count <= 64 {
+                    // Explicit bound IP header: [0x05 | ipLen | ipASCII | portHi | portLo]
+                    hdr.append(0x05)
+                    hdr.append(UInt8(ipData.count))
+                    hdr.append(ipData)
+                } else {
+                    hdr.append(preferIPv6Guest ? 0x04 : 0x01)
+                }
+                hdr.append(UInt8((guestPort >> 8) & 0xFF))
+                hdr.append(UInt8(guestPort & 0xFF))
+
                 guard Self.writeAll(fd: vsockFD, data: hdr) else { return }
 
-                // Read 1-byte connect status from guest
                 guard let status = Self.readExact(fd: vsockFD, count: 1), status[0] == 0x00 else {
                     return
                 }
 
-                // Bidirectional full-duplex splice
                 let group = DispatchGroup()
                 group.enter()
                 self.ioQueue.async {

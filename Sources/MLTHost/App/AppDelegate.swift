@@ -708,8 +708,13 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         return vmManager.portForwardManager.currentPorts()
     }
 
-    public func forwardLinuxPort(guestPort: UInt16, hostPort: UInt16?, hostBind: String) throws -> String {
-        let msg = try vmManager.portForwardManager.forwardPort(guestPort: guestPort, hostPort: hostPort, hostBind: hostBind)
+    public func forwardLinuxPort(guestPort: UInt16, hostPort: UInt16?, hostBind: String, autoOffset: Bool = false) throws -> String {
+        let msg = try vmManager.portForwardManager.forwardPort(
+            guestPort: guestPort,
+            hostPort: hostPort,
+            hostBind: hostBind,
+            autoOffsetIfBusy: autoOffset
+        )
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
@@ -771,6 +776,12 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
             MLTLogger.shared.log(msg)
             statusBar?.refresh(snapshot: currentStatusSnapshot())
             settingsWindow?.refresh()
+        } catch let pfErr as HostPortForwardError {
+            MLTLogger.shared.log("Port forward conflict for :\(port.port): \(pfErr.localizedDescription)", level: "WARN")
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                _ = self.presentPortConflictOfferAndRetry(guestPort: port.port, error: pfErr)
+            }
         } catch {
             MLTLogger.shared.log("Port forward toggle failed for :\(port.port): \(error.localizedDescription)", level: "WARN")
             DispatchQueue.main.async {
@@ -782,6 +793,48 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
                 NSApp.activate(ignoringOtherApps: true)
                 alert.runModal()
             }
+        }
+    }
+
+    @discardableResult
+    private func presentPortConflictOfferAndRetry(guestPort: UInt16, error: HostPortForwardError) -> Result<String, Error> {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+
+        if let suggested = error.suggestedPort {
+            let diff = Int(suggested) - Int(error.requestedPort)
+            let offsetNote = diff > 0 ? " (+\(diff))" : ""
+            switch error {
+            case .portInUseOnMacOS(let req, _):
+                alert.messageText = "Port \(req) is Already in Use on macOS"
+                alert.informativeText = "macOS is already using port \(req).\n\nWould you like to forward Linux :\(guestPort) to macOS localhost:\(suggested)\(offsetNote) instead?"
+            case .privilegedPortOnMacOS(let req, _):
+                alert.messageText = "Port \(req) Requires Elevated Privileges on macOS"
+                alert.informativeText = "Port \(req) is privileged (< 1024) on macOS.\n\nWould you like to forward Linux :\(guestPort) to macOS localhost:\(suggested) instead?"
+            case .bindFailed:
+                break
+            }
+            alert.addButton(withTitle: "Forward to localhost:\(suggested)")
+            alert.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn {
+                do {
+                    let msg = try self.forwardLinuxPort(guestPort: guestPort, hostPort: suggested, hostBind: "127.0.0.1", autoOffset: false)
+                    MLTLogger.shared.log(msg)
+                    return .success(msg)
+                } catch {
+                    return .failure(error)
+                }
+            }
+            return .success("Cancelled forwarding port :\(guestPort)")
+        } else {
+            alert.alertStyle = .warning
+            alert.messageText = "Could Not Forward Port :\(guestPort)"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "OK")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            return .failure(error)
         }
     }
 
@@ -1069,6 +1122,8 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
             let msg = try vmManager.portForwardManager.togglePort(port)
             statusBar?.refresh(snapshot: currentStatusSnapshot())
             return .success(msg)
+        } catch let pfErr as HostPortForwardError {
+            return presentPortConflictOfferAndRetry(guestPort: port.port, error: pfErr)
         } catch {
             return .failure(error)
         }

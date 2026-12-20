@@ -125,6 +125,12 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
                 self.delegate?.vmManager(self, didChangeState: self.state)
             }
         }
+        portForwardManager.onWatchNeedChanged = { [weak self] needed in
+            guard let self else { return }
+            if self.state == .running && self.guestReady {
+                self.sendControlMessage(MLTGuestControlMsg(type: "set_port_watch", autoForwardPorts: needed))
+            }
+        }
         portForwardManager.updateConfig(
             autoForward: config.autoForwardLocalhostPorts,
             customRules: config.customPortForwards,
@@ -892,15 +898,14 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
     /// auto-forward port watcher flag, and MTU) into Linux (ARM64 + x86_64).
     public func syncGuestNetwork() {
         let snap = networkProxy.refreshNetworkState(notify: false)
-        let (vpnHostNet, autoFwd): (Bool, Bool) = stateLock.withLock {
-            (self.config.vpnHostNetworking, self.config.autoForwardLocalhostPorts)
-        }
+        let vpnHostNet: Bool = stateLock.withLock { self.config.vpnHostNetworking }
+        let watchPorts = portForwardManager.needsActivePortWatch
         sendControlMessage(MLTGuestControlMsg(
             type: "set_network",
             dnsServers: Array(snap.dnsServers.prefix(4)),
             dnsSearchDomains: Array(snap.searchDomains.prefix(6)),
             vpnHostNetworking: vpnHostNet,
-            autoForwardPorts: autoFwd,
+            autoForwardPorts: watchPorts,
             mtu: snap.optimalMTU
         ))
     }

@@ -1597,13 +1597,13 @@ private struct GeneralVMSettingsTab: View {
                     .padding(8)
                 }
 
-                GroupBox("Host → Guest NAT & Port Forwarding (Localhost)") {
+                GroupBox("Host → Guest NAT & Port Forwarding") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .top, spacing: 12) {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("Auto-forward Linux localhost ports to macOS localhost (WSL2-style)")
+                                Text("Auto-forward Linux listening ports to macOS localhost (WSL2-style)")
                                     .font(.body.weight(.semibold))
-                                Text("Off by default: ports are NOT automatically exposed to macOS. Pick individual Linux 127.0.0.1 listening ports below or from the Menu Bar → Forwarded Ports. Ports that do not listen on 127.0.0.1 are hidden.")
+                                Text("Off by default: ports are NOT automatically exposed to macOS. Pick any listening Linux port below or in Menu Bar → Forwarded Ports. If macOS already uses a port, +1 is offered automatically; when Linux frees the port, forwarding is automatically removed.")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -1614,7 +1614,7 @@ private struct GeneralVMSettingsTab: View {
                                 set: { enabled in
                                     vm.config.autoForwardLocalhostPorts = enabled
                                     vm.saveConfig(banner: enabled
-                                        ? "WSL2-style auto-forwarding enabled for Linux 127.0.0.1 ports."
+                                        ? "WSL2-style auto-forwarding enabled for Linux listening ports."
                                         : "Opt-in mode active — select individual ports in the Menu Bar or Settings.")
                                 }
                             ))
@@ -1625,7 +1625,7 @@ private struct GeneralVMSettingsTab: View {
                         Divider()
 
                         HStack {
-                            Text("Detected Linux Localhost Ports (127.0.0.1 / 0.0.0.0 / ::1)")
+                            Text("Detected Linux Listening Ports")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
                             if vm.linuxPorts.contains(where: { $0.isForwarded }) {
@@ -1642,11 +1642,11 @@ private struct GeneralVMSettingsTab: View {
                         }
 
                         if vm.status.vmState != .running {
-                            Text("Start the Linux VM to detect listening 127.0.0.1 ports (for example, `python3 -m http.server 8000`).")
+                            Text("Start the Linux VM to detect listening ports (for example, `python3 -m http.server 8000`).")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         } else if vm.linuxPorts.isEmpty {
-                            Text("No Linux services currently listening on 127.0.0.1 / localhost. Start a server in Linux and click Refresh (or open Menu Bar → Forwarded Ports).")
+                            Text("No Linux services currently listening. Start a server in Linux and click Refresh (or open Menu Bar → Forwarded Ports).")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         } else {
@@ -1679,7 +1679,7 @@ private struct GeneralVMSettingsTab: View {
                                             }
                                             if p.isForwarded {
                                                 let hostDisp = p.hostBindAddress == "0.0.0.0" ? "0.0.0.0:\(p.hostPort)" : "localhost:\(p.hostPort)"
-                                                Text("macOS \(hostDisp) → Linux 127.0.0.1:\(p.port) (via VSOCK — VPN-proof)")
+                                                Text("macOS \(hostDisp) → Linux \(p.listenAddress):\(p.port) (via VSOCK — VPN-proof)")
                                                     .font(.caption2)
                                                     .foregroundColor(.secondary)
                                             } else if let err = p.lastError, !err.isEmpty {
