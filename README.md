@@ -33,6 +33,14 @@ Native Apple Silicon macOS Linux subsystem powered by Apple's `Virtualization.fr
   - **Settings → Storage & Reset** shows live APFS sparse Linux disk usage (`actual macOS space used / virtual capacity`), cached image size, total storage, **Change Virtual Disk Size** (`16–512 GB` — prompts for reboot and automatically resizes both the sparse disk image and the guest `ext4` filesystem while preserving all data), plus 1-click **Reset & Reinstall Clean Linux** and **Delete All Linux Data** (also via `mls resize-disk`, `mls reset`, and `mls delete-data`).
 - **Start at macOS Login (Optional)**:
   - Toggle **Start MacLinuxSubsystem automatically at macOS login** in **Settings → VM & Network → Startup & Login**, directly in the **Menu Bar Tray Icon (`Start at macOS Login`)**, or via `mls config set launch-at-login true|false`. Installs a user LaunchAgent (`--background`) while keeping the Linux VM stopped (0% CPU, 0 MB RAM) until you open a terminal or Linux app.
+- **Focused Menu Bar Tray & Full Native Settings UI**:
+  - The **Menu Bar Tray Icon** stays focused on safe daily actions: live VM/power status, 1-click **New LTerm(Arm)** & **New LTerm(x86_64)**, **Linux GUI Apps** launch/link, 1-click **USB Devices** sharing (auto-refreshed on open), **Power Mode 1–3**, VM Start/Pause/Stop, **Start at macOS Login**, **iTerm2: New Tab in Same Folder**, and **Settings…**.
+  - Destructive, refresh/rescan, and advanced diagnostic actions live exclusively in **Settings** (`mls settings` or `⌘,`):
+    - **Settings → Linux Apps**: `Rescan Apps` and `Unlink All`
+    - **Settings → Sharing & Zsh**: Live folder shares, `Sync Zsh Now`, and manual USB `Refresh`
+    - **Settings → iTerm2 & Tabs**: `Install / Refresh Profiles`
+    - **Settings → Storage & Reset**: Disk resize, `Reset & Reinstall Clean Linux`, and `Delete All Data…`
+    - **Settings → VM & Network**: `Reveal Logs` and `Reveal Config`
 - **macOS Power Saving (Live-Switchable Modes 1–3)**:
   - **Mode 1 (`balanced`, default)**: Auto-pauses (`vm.pause()`, **0% CPU**, ~30 ms wake) after 60 s AC / 30 s Battery / 15 s Low Power Mode, then suspends to disk / stops after 15 min AC / 5 min Battery to reclaim 100% of RAM.
   - **Mode 2 (`instant`)**: Auto-pauses to 0% CPU while keeping RAM warm for instant ~30 ms wake.
