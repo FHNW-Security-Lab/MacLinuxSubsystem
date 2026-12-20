@@ -366,6 +366,14 @@ private func printStatus(_ s: MLTStatusSnapshot) {
         let mode = (s.vpnHostNetworking ?? true) ? "Host/VPN Tunnel" : "Direct vmnet"
         print("  Network / VPN:  \(mode) — \(netSummary)")
     }
+    if let gIP = s.guestIP, !gIP.isEmpty {
+        let gwPart = s.hostGatewayIP.map { " (Gateway: \($0))" } ?? ""
+        print("  Guest NAT IP:   \(gIP)\(gwPart)")
+    }
+    let fwdCnt = s.forwardedPortsCount ?? 0
+    let listenCnt = s.listeningPortsCount ?? 0
+    let autoStr = (s.autoForwardLocalhostPorts ?? false) ? "Auto-Forward ON" : "Opt-In"
+    print("  Port Forwards:  \(fwdCnt) active, \(listenCnt) Linux 127.0.0.1 listening (\(autoStr))")
     if let err = s.lastError, !err.isEmpty {
         print("  Last Error:     \(err)")
     }
@@ -396,6 +404,8 @@ private func printUsage() {
       mls config [show|set <key> <val>]  View or update configuration
       mls usb [list|attach <id>|detach <id>|detach-all]
                                          Share/detach macOS USB devices into Linux (also in tray icon)
+      mls ports [list|forward <port> [--host-port <p>] [--bind 127.0.0.1|0.0.0.0]|unforward <port>|unforward-all|add-rule <hostP> <guestP> [--bind <addr>]|remove-rule <hostP>]
+                                         Inspect & forward Linux 127.0.0.1 listening ports to macOS localhost (also in tray icon)
       mls shares [list|add <dir> [--name <n>] [--ro]|remove <n>]
                                          Configure live Host <-> Linux shared folders (/mnt/shared)
       mls zsh sync                       Trigger immediate one-way ~/.zshrc & ~/.oh-my-zsh sync
@@ -806,6 +816,118 @@ case "usb":
                 for d in devs {
                     let state = d.isAttached ? "[shared port \(d.attachedPort ?? 0)]" : "[macOS]        "
                     print(String(format: "  %@  0x%08x  %@  %@ (%@)", state, d.locationID, d.vidPidString, d.displayName, d.speedLabel))
+                }
+            }
+            exit(0)
+        }
+    } catch {
+        fputs("mls: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+case "ports":
+    let sub = args.count > 1 ? args[1] : "list"
+    do {
+        switch sub {
+        case "forward", "add":
+            guard args.count >= 3, let gPort = UInt16(args[2]), gPort > 0 else {
+                fputs("Usage: mls ports forward <linux-port> [--host-port <p>] [--bind 127.0.0.1|0.0.0.0]\n", stderr)
+                exit(1)
+            }
+            var hPort: UInt16?
+            var bindAddr = "127.0.0.1"
+            var i = 3
+            while i < args.count {
+                if args[i] == "--host-port", i + 1 < args.count { hPort = UInt16(args[i + 1]); i += 2 }
+                else if args[i] == "--bind", i + 1 < args.count { bindAddr = args[i + 1]; i += 2 }
+                else { i += 1 }
+            }
+            let resp = try sendControl(MLTControlRequest(
+                action: "port_forward",
+                guestPort: gPort,
+                hostPort: hPort,
+                hostBindAddress: bindAddr
+            ))
+            print(resp.message ?? (resp.ok ? "Forwarded port :\(gPort)" : "Failed"))
+            exit(resp.ok ? 0 : 1)
+
+        case "unforward", "stop", "rm":
+            guard args.count >= 3, let gPort = UInt16(args[2]), gPort > 0 else {
+                fputs("Usage: mls ports unforward <linux-port>\n", stderr)
+                exit(1)
+            }
+            let resp = try sendControl(MLTControlRequest(action: "port_unforward", guestPort: gPort))
+            print(resp.message ?? "Stopped forwarding port :\(gPort)")
+            exit(resp.ok ? 0 : 1)
+
+        case "unforward-all", "stop-all":
+            let resp = try sendControl(MLTControlRequest(action: "port_unforward_all"))
+            print(resp.message ?? "Stopped all port forwards")
+            exit(resp.ok ? 0 : 1)
+
+        case "add-rule":
+            guard args.count >= 4, let hPort = UInt16(args[2]), hPort > 0, let gPort = UInt16(args[3]), gPort > 0 else {
+                fputs("Usage: mls ports add-rule <host-port> <linux-port> [--bind 127.0.0.1|0.0.0.0] [--name <label>]\n", stderr)
+                exit(1)
+            }
+            var bindAddr = "127.0.0.1"
+            var label = ""
+            var i = 4
+            while i < args.count {
+                if args[i] == "--bind", i + 1 < args.count { bindAddr = args[i + 1]; i += 2 }
+                else if args[i] == "--name", i + 1 < args.count { label = args[i + 1]; i += 2 }
+                else { i += 1 }
+            }
+            var cfg = MLTConfig.load()
+            cfg.customPortForwards.removeAll { $0.hostPort == hPort && $0.hostBind == bindAddr }
+            cfg.customPortForwards.append(MLTCustomPortForward(name: label, hostBind: bindAddr, hostPort: hPort, guestPort: gPort, enabled: true))
+            try cfg.save()
+            _ = try? sendControl(MLTControlRequest(action: "reload_ports"))
+            print("Added persistent NAT rule: \(bindAddr):\(hPort) -> Linux :\(gPort)")
+            exit(0)
+
+        case "remove-rule":
+            guard args.count >= 3, let hPort = UInt16(args[2]), hPort > 0 else {
+                fputs("Usage: mls ports remove-rule <host-port>\n", stderr)
+                exit(1)
+            }
+            var cfg = MLTConfig.load()
+            let before = cfg.customPortForwards.count
+            cfg.customPortForwards.removeAll { $0.hostPort == hPort }
+            if cfg.customPortForwards.count == before {
+                fputs("mls: custom NAT rule for host port \(hPort) not found.\n", stderr)
+                exit(1)
+            }
+            try cfg.save()
+            _ = try? sendControl(MLTControlRequest(action: "reload_ports"))
+            print("Removed persistent NAT rule for host port \(hPort).")
+            exit(0)
+
+        default:
+            let resp = try sendControl(MLTControlRequest(action: "ports_list"))
+            let cfg = resp.config ?? MLTConfig.load()
+            if let st = resp.status, let ip = st.guestIP, !ip.isEmpty {
+                print("Linux NAT IP: \(ip)\(st.hostGatewayIP.map { "  (Host Gateway: \($0))" } ?? "")")
+            }
+            print("Auto-Forward Localhost Ports (WSL2-style): \(cfg.autoForwardLocalhostPorts ? "ON" : "OFF (opt-in)")")
+            let ports = resp.ports ?? []
+            if ports.isEmpty {
+                print("Detected Linux 127.0.0.1 listening ports: none")
+            } else {
+                print("Detected Linux 127.0.0.1 listening ports:")
+                for p in ports {
+                    let st = p.isForwarded
+                        ? (p.isAutoForwarded ? "[auto -> \(p.hostBindAddress):\(p.hostPort)]" : "[fwd -> \(p.hostBindAddress):\(p.hostPort)]")
+                        : "[not forwarded]"
+                    print(String(format: "  :%-5d  %-16s  (%@)  %@", Int(p.port), (p.displayProcess as NSString).utf8String!, p.listenAddress, st))
+                }
+            }
+            if !cfg.customPortForwards.isEmpty {
+                print("Persistent Custom NAT Rules:")
+                for r in cfg.customPortForwards {
+                    let tag = r.enabled ? "[on] " : "[off]"
+                    let lbl = r.name.isEmpty ? "" : " (\(r.name))"
+                    print("  \(tag) \(r.hostBind):\(r.hostPort) -> Linux :\(r.guestPort)\(lbl)")
                 }
             }
             exit(0)

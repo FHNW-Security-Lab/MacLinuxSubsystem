@@ -11,6 +11,11 @@ public protocol StatusBarActionsDelegate: AnyObject {
     func usbDevicesForMenu() -> [MLTUSBDeviceInfo]
     func didToggleUSBDevice(_ device: MLTUSBDeviceInfo)
     func didSelectDetachAllUSBDevices()
+    func linuxPortsForMenu() -> [MLTLinuxPortInfo]
+    func isAutoForwardPortsEnabledForMenu() -> Bool
+    func didToggleLinuxPort(_ port: MLTLinuxPortInfo)
+    func didSelectStopAllPortForwards()
+    func didSelectOpenPortSettings()
     func didSelectOpenSettings()
     func didToggleLaunchAtLogin()
     func didSelectOpenTerminal(arch: MLTArch)
@@ -201,6 +206,75 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         usbRoot.submenu = usbMenu
         menu.addItem(usbRoot)
 
+        // Forwarded Ports submenu — 1-click opt-in localhost port forwarding (like USB Devices!)
+        let linuxPorts = delegate.linuxPortsForMenu()
+        let autoFwd = delegate.isAutoForwardPortsEnabledForMenu()
+        let forwardedCount = linuxPorts.filter { $0.isForwarded }.count
+        let portsMenu = NSMenu()
+        if snap.vmState != .running {
+            let hint = NSMenuItem(
+                title: snap.vmState == .paused
+                    ? "Linux VM is paused — resume to detect listening ports"
+                    : "Start Linux VM to detect listening 127.0.0.1 ports",
+                action: nil,
+                keyEquivalent: ""
+            )
+            hint.isEnabled = false
+            portsMenu.addItem(hint)
+        } else if linuxPorts.isEmpty {
+            let empty = NSMenuItem(title: "No Linux localhost (127.0.0.1) ports listening", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            portsMenu.addItem(empty)
+        } else {
+            let hint = NSMenuItem(title: "Click a Linux 127.0.0.1 port to forward to macOS localhost / stop:", action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            portsMenu.addItem(hint)
+            portsMenu.addItem(.separator())
+            for p in linuxPorts {
+                let hostLabel = p.hostBindAddress == "0.0.0.0" ? "0.0.0.0:\(p.hostPort)" : "localhost:\(p.hostPort)"
+                let suffix = p.isForwarded
+                    ? " → \(hostLabel)\(p.isAutoForwarded ? " (Auto)" : "")"
+                    : " (\(p.listenAddress))"
+                let item = NSMenuItem(
+                    title: ":\(p.port) — \(p.displayProcess)\(suffix)",
+                    action: #selector(togglePortItem(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = p
+                item.state = p.isForwarded ? .on : .off
+                portsMenu.addItem(item)
+            }
+        }
+        if forwardedCount > 0 {
+            portsMenu.addItem(.separator())
+            let stopAll = NSMenuItem(title: "Stop All Port Forwards", action: #selector(stopAllPorts), keyEquivalent: "")
+            stopAll.target = self
+            portsMenu.addItem(stopAll)
+        }
+        portsMenu.addItem(.separator())
+        let managePorts = NSMenuItem(
+            title: autoFwd ? "Port & NAT Settings… (Auto-Forward ON)" : "Port & NAT Settings…",
+            action: #selector(openPortSettings),
+            keyEquivalent: ""
+        )
+        managePorts.target = self
+        portsMenu.addItem(managePorts)
+
+        let portsTitle: String
+        if forwardedCount > 0 {
+            portsTitle = autoFwd
+                ? "Forwarded Ports (\(forwardedCount) active — Auto)"
+                : "Forwarded Ports (\(forwardedCount) active / \(linuxPorts.count))"
+        } else if !linuxPorts.isEmpty {
+            portsTitle = "Forwarded Ports (0 / \(linuxPorts.count) listening)"
+        } else {
+            portsTitle = autoFwd ? "Forwarded Ports (Auto)" : "Forwarded Ports (0)"
+        }
+        let portsRoot = NSMenuItem(title: portsTitle, action: nil, keyEquivalent: "")
+        portsRoot.submenu = portsMenu
+        menu.addItem(portsRoot)
+
         menu.addItem(.separator())
 
         // Power Saving Mode Selector (Modes 1–3)
@@ -286,6 +360,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func detachAllUSB() { delegate?.didSelectDetachAllUSBDevices() }
+
+    @objc private func togglePortItem(_ sender: NSMenuItem) {
+        if let port = sender.representedObject as? MLTLinuxPortInfo {
+            delegate?.didToggleLinuxPort(port)
+        }
+    }
+
+    @objc private func stopAllPorts() { delegate?.didSelectStopAllPortForwards() }
+    @objc private func openPortSettings() { delegate?.didSelectOpenPortSettings() }
 
     @objc private func selectPowerMode(_ sender: NSMenuItem) {
         if let mode = MLTPowerMode(rawValue: sender.tag) {

@@ -36,6 +36,9 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         self.powerManager.delegate = self
         self.waylandCompositor.delegate = self
         self.ipcServer.delegate = self
+        self.vmManager.portForwardManager.onTrafficActivity = { [weak self] in
+            self?.powerManager.noteTransientActivity()
+        }
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -107,6 +110,7 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
 
     public func applicationWillTerminate(_ notification: Notification) {
         ipcServer.stop()
+        vmManager.portForwardManager.stopAllListeners()
         if vmManager.state == .running || vmManager.state == .paused {
             let sem = DispatchSemaphore(value: 0)
             vmManager.gracefulStop(reason: "MacLinuxTerminal quitting") { _ in sem.signal() }
@@ -170,6 +174,8 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
     public func currentStatusSnapshot() -> MLTStatusSnapshot {
         let cfg = currentConfig()
         let netSnap = vmManager.networkProxy.snapshot()
+        let (guestIP, hostGW) = vmManager.portForwardManager.networkAddresses()
+        let (fwdCount, listenCount) = vmManager.portForwardManager.counts()
         return MLTStatusSnapshot(
             vmState: vmManager.state,
             distro: cfg.distro,
@@ -192,7 +198,12 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
             storage: MLTStorageStats.collect(),
             vpnHostNetworking: cfg.vpnHostNetworking,
             vpnActive: netSnap.vpnActive,
-            networkSummary: netSnap.summary
+            networkSummary: netSnap.summary,
+            guestIP: guestIP,
+            hostGatewayIP: hostGW,
+            forwardedPortsCount: fwdCount,
+            listeningPortsCount: listenCount,
+            autoForwardLocalhostPorts: cfg.autoForwardLocalhostPorts
         )
     }
 
@@ -259,6 +270,8 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
             cfg.ctrlTOpensNewTab = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
         case "vpn-network", "vpn-tunnel", "host-network":
             cfg.vpnHostNetworking = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
+        case "auto-forward-ports", "auto-ports", "wsl-ports":
+            cfg.autoForwardLocalhostPorts = (value.lowercased() == "true" || value == "1" || value.lowercased() == "yes")
         case "disk-gb", "disk":
             guard let gb = Int(value), gb >= 16, gb <= 512 else {
                 throw NSError(domain: "mlt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected 16..512 (GB)"])
@@ -379,6 +392,10 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
     }
 
     public func openSettingsWindow() {
+        openSettingsWindow(tab: nil)
+    }
+
+    public func openSettingsWindow(tab: Int?) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if self.settingsWindow == nil {
@@ -393,7 +410,7 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
             if self.vmManager.state == .running && self.syncedDesktopApps().isEmpty {
                 self.vmManager.requestAppsSync()
             }
-            self.settingsWindow?.showWindow()
+            self.settingsWindow?.showWindow(tab: tab)
         }
     }
 
@@ -684,6 +701,59 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
         return "Reloaded \(updated.sharedFolders.filter { $0.enabled }.count) custom shared folder(s) live"
     }
 
+    public func listLinuxPorts(refresh: Bool) -> [MLTLinuxPortInfo] {
+        if refresh {
+            return vmManager.scanGuestPortsSync(timeoutSeconds: 0.6)
+        }
+        return vmManager.portForwardManager.currentPorts()
+    }
+
+    public func forwardLinuxPort(guestPort: UInt16, hostPort: UInt16?, hostBind: String) throws -> String {
+        let msg = try vmManager.portForwardManager.forwardPort(guestPort: guestPort, hostPort: hostPort, hostBind: hostBind)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
+            self.settingsWindow?.refresh()
+        }
+        return msg
+    }
+
+    public func unforwardLinuxPort(guestPort: UInt16) -> String {
+        let msg = vmManager.portForwardManager.unforwardPort(guestPort: guestPort)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
+            self.settingsWindow?.refresh()
+        }
+        return msg
+    }
+
+    public func stopAllLinuxPortForwards() -> String {
+        let msg = vmManager.portForwardManager.stopAllDynamicForwards()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
+            self.settingsWindow?.refresh()
+        }
+        return msg
+    }
+
+    public func reloadCustomPortForwardsFromDisk() -> String {
+        let diskCfg = MLTConfig.load()
+        let updated: MLTConfig = configLock.withLock {
+            self.config.customPortForwards = diskCfg.customPortForwards
+            self.config.autoForwardLocalhostPorts = diskCfg.autoForwardLocalhostPorts
+            return self.config
+        }
+        vmManager.updateConfig(updated)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statusBar?.refresh(snapshot: self.currentStatusSnapshot())
+            self.settingsWindow?.refresh()
+        }
+        return "Reloaded \(updated.customPortForwards.filter { $0.enabled }.count) custom NAT port rule(s)"
+    }
+
     // MARK: - StatusBarActionsDelegate
 
     public func statusSnapshotForMenu() -> MLTStatusSnapshot { currentStatusSnapshot() }
@@ -692,6 +762,36 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
     public func isITermSameFolderTabEnabledForMenu() -> Bool { currentConfig().itermOpenTabInSameFolder }
     public func isLaunchAtLoginEnabledForMenu() -> Bool { LaunchAtLoginManager.isEnabled() }
     public func usbDevicesForMenu() -> [MLTUSBDeviceInfo] { vmManager.usbManager.refreshDevices(notify: false) }
+    public func linuxPortsForMenu() -> [MLTLinuxPortInfo] { vmManager.scanGuestPortsSync(timeoutSeconds: 0.35) }
+    public func isAutoForwardPortsEnabledForMenu() -> Bool { currentConfig().autoForwardLocalhostPorts }
+
+    public func didToggleLinuxPort(_ port: MLTLinuxPortInfo) {
+        do {
+            let msg = try vmManager.portForwardManager.togglePort(port)
+            MLTLogger.shared.log(msg)
+            statusBar?.refresh(snapshot: currentStatusSnapshot())
+            settingsWindow?.refresh()
+        } catch {
+            MLTLogger.shared.log("Port forward toggle failed for :\(port.port): \(error.localizedDescription)", level: "WARN")
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Could Not Forward Port :\(port.port)"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle: "OK")
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
+    }
+
+    public func didSelectStopAllPortForwards() {
+        _ = stopAllLinuxPortForwards()
+    }
+
+    public func didSelectOpenPortSettings() {
+        openSettingsWindow(tab: 5)
+    }
 
     public func didToggleLaunchAtLogin() {
         let next = !LaunchAtLoginManager.isEnabled()
@@ -950,6 +1050,40 @@ public final class HostAppDelegate: NSObject, NSApplicationDelegate,
                 DispatchQueue.main.async { completion(.failure(error)) }
             }
         }
+    }
+
+    public func settingsLinuxPorts() -> [MLTLinuxPortInfo] {
+        vmManager.portForwardManager.currentPorts()
+    }
+
+    public func settingsDidRequestRefreshLinuxPorts(completion: @escaping ([MLTLinuxPortInfo]) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let ports = self.vmManager.scanGuestPortsSync(timeoutSeconds: 0.8)
+            DispatchQueue.main.async { completion(ports) }
+        }
+    }
+
+    public func settingsDidToggleLinuxPort(_ port: MLTLinuxPortInfo) -> Result<String, Error> {
+        do {
+            let msg = try vmManager.portForwardManager.togglePort(port)
+            statusBar?.refresh(snapshot: currentStatusSnapshot())
+            return .success(msg)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    public func settingsDidRequestStopAllPorts() -> String {
+        stopAllLinuxPortForwards()
+    }
+
+    public func settingsCustomRuleError(for ruleID: String) -> String? {
+        vmManager.portForwardManager.customRuleError(for: ruleID)
+    }
+
+    public func settingsIsCustomRuleActive(_ ruleID: String) -> Bool {
+        vmManager.portForwardManager.isCustomRuleActive(ruleID)
     }
 
     public func settingsWindowDidOpen() {

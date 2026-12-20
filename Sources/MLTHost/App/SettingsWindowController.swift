@@ -35,6 +35,12 @@ public protocol SettingsWindowDelegate: AnyObject {
     func settingsDidRequestDetachAllUSB() -> String
     func settingsZshSyncSummary() -> String
     func settingsDidRequestSyncZshNow(completion: @escaping (Result<String, Error>) -> Void)
+    func settingsLinuxPorts() -> [MLTLinuxPortInfo]
+    func settingsDidRequestRefreshLinuxPorts(completion: @escaping ([MLTLinuxPortInfo]) -> Void)
+    func settingsDidToggleLinuxPort(_ port: MLTLinuxPortInfo) -> Result<String, Error>
+    func settingsDidRequestStopAllPorts() -> String
+    func settingsCustomRuleError(for ruleID: String) -> String?
+    func settingsIsCustomRuleActive(_ ruleID: String) -> Bool
     func settingsWindowDidOpen()
     func settingsWindowDidClose()
 }
@@ -60,6 +66,12 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var usbBusyLocationID: UInt32? = nil
     @Published public var zshSyncSummary: String = ""
     @Published public var zshSyncBusy: Bool = false
+    @Published public var linuxPorts: [MLTLinuxPortInfo] = []
+    @Published public var portsRefreshBusy: Bool = false
+    @Published public var newRuleHostBind: String = "127.0.0.1"
+    @Published public var newRuleHostPortText: String = ""
+    @Published public var newRuleGuestPortText: String = ""
+    @Published public var newRuleName: String = ""
 
     public weak var delegate: SettingsWindowDelegate?
 
@@ -100,6 +112,7 @@ public final class SettingsViewModel: ObservableObject {
         self.storageStats = newStatus.storage ?? MLTStorageStats.collect()
         self.usbDevices = d.settingsUSBDevices()
         self.zshSyncSummary = d.settingsZshSyncSummary()
+        self.linuxPorts = d.settingsLinuxPorts()
         if !maintenanceBusy {
             self.resetDistro = newCfg.distro
             self.resetDiskSizeGB = newCfg.diskSizeGB
@@ -298,6 +311,73 @@ public final class SettingsViewModel: ObservableObject {
                 self.showBanner("Zsh sync failed: \(err.localizedDescription)")
             }
         }
+    }
+
+    public func refreshLinuxPorts() {
+        guard !portsRefreshBusy else { return }
+        portsRefreshBusy = true
+        delegate?.settingsDidRequestRefreshLinuxPorts { [weak self] ports in
+            guard let self else { return }
+            self.portsRefreshBusy = false
+            self.linuxPorts = ports
+            self.refreshFromDelegate()
+        }
+    }
+
+    public func toggleLinuxPort(_ port: MLTLinuxPortInfo) {
+        guard let result = delegate?.settingsDidToggleLinuxPort(port) else { return }
+        refreshFromDelegate()
+        switch result {
+        case .success(let msg):
+            showBanner(msg)
+        case .failure(let err):
+            showBanner(err.localizedDescription)
+        }
+    }
+
+    public func stopAllLinuxPorts() {
+        let msg = delegate?.settingsDidRequestStopAllPorts() ?? "Stopped all port forwards"
+        refreshFromDelegate()
+        showBanner(msg)
+    }
+
+    public func addCustomPortRule() {
+        let hTrim = newRuleHostPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let gTrim = newRuleGuestPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let hostP = UInt16(hTrim), hostP > 0 else {
+            showBanner("Enter a valid macOS host port (1–65535).")
+            return
+        }
+        let guestP: UInt16
+        if gTrim.isEmpty {
+            guestP = hostP
+        } else if let parsed = UInt16(gTrim), parsed > 0 {
+            guestP = parsed
+        } else {
+            showBanner("Enter a valid Linux guest port (1–65535).")
+            return
+        }
+        if config.customPortForwards.contains(where: { $0.hostPort == hostP && $0.hostBind == newRuleHostBind }) {
+            showBanner("A NAT rule for \(newRuleHostBind):\(hostP) already exists.")
+            return
+        }
+        let rule = MLTCustomPortForward(
+            name: newRuleName.trimmingCharacters(in: .whitespacesAndNewlines),
+            hostBind: newRuleHostBind,
+            hostPort: hostP,
+            guestPort: guestP,
+            enabled: true
+        )
+        config.customPortForwards.append(rule)
+        newRuleHostPortText = ""
+        newRuleGuestPortText = ""
+        newRuleName = ""
+        saveConfig(banner: "Added NAT forward \(rule.hostBind):\(rule.hostPort) → Linux :\(rule.guestPort)")
+    }
+
+    public func removeCustomPortRule(id: String) {
+        config.customPortForwards.removeAll { $0.id == id }
+        saveConfig(banner: "Removed custom NAT port forward rule.")
     }
 
     public var filteredApps: [MLTDesktopApp] {
@@ -1491,6 +1571,221 @@ private struct GeneralVMSettingsTab: View {
                                 .font(.caption.bold())
                                 .foregroundColor(.secondary)
                         }
+
+                        HStack(spacing: 16) {
+                            HStack(spacing: 4) {
+                                Text("Linux NAT IP:")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Text(vm.status.guestIP ?? (vm.status.vmState == .running ? "Assigning…" : "VM stopped"))
+                                    .font(.caption.monospaced())
+                                    .foregroundColor(.primary)
+                            }
+                            if let gw = vm.status.hostGatewayIP, !gw.isEmpty {
+                                HStack(spacing: 4) {
+                                    Text("Host Gateway:")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    Text(gw)
+                                        .font(.caption.monospaced())
+                                        .foregroundColor(.primary)
+                                }
+                            }
+                            Spacer()
+                        }
+                    }
+                    .padding(8)
+                }
+
+                GroupBox("Host → Guest NAT & Port Forwarding (Localhost)") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Auto-forward Linux localhost ports to macOS localhost (WSL2-style)")
+                                    .font(.body.weight(.semibold))
+                                Text("Off by default: ports are NOT automatically exposed to macOS. Pick individual Linux 127.0.0.1 listening ports below or from the Menu Bar → Forwarded Ports. Ports that do not listen on 127.0.0.1 are hidden.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { vm.config.autoForwardLocalhostPorts },
+                                set: { enabled in
+                                    vm.config.autoForwardLocalhostPorts = enabled
+                                    vm.saveConfig(banner: enabled
+                                        ? "WSL2-style auto-forwarding enabled for Linux 127.0.0.1 ports."
+                                        : "Opt-in mode active — select individual ports in the Menu Bar or Settings.")
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                        }
+
+                        Divider()
+
+                        HStack {
+                            Text("Detected Linux Localhost Ports (127.0.0.1 / 0.0.0.0 / ::1)")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if vm.linuxPorts.contains(where: { $0.isForwarded }) {
+                                Button("Stop All") {
+                                    vm.stopAllLinuxPorts()
+                                }
+                                .controlSize(.small)
+                            }
+                            Button(action: { vm.refreshLinuxPorts() }) {
+                                Label(vm.portsRefreshBusy ? "Scanning…" : "Refresh", systemImage: "arrow.clockwise")
+                            }
+                            .controlSize(.small)
+                            .disabled(vm.portsRefreshBusy || vm.status.vmState != .running)
+                        }
+
+                        if vm.status.vmState != .running {
+                            Text("Start the Linux VM to detect listening 127.0.0.1 ports (for example, `python3 -m http.server 8000`).")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        } else if vm.linuxPorts.isEmpty {
+                            Text("No Linux services currently listening on 127.0.0.1 / localhost. Start a server in Linux and click Refresh (or open Menu Bar → Forwarded Ports).")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        } else {
+                            VStack(spacing: 6) {
+                                ForEach(vm.linuxPorts) { p in
+                                    HStack(spacing: 10) {
+                                        Image(systemName: p.isForwarded ? "arrow.left.arrow.right.circle.fill" : "network")
+                                            .foregroundColor(p.isForwarded ? .green : .secondary)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(":\(p.port)")
+                                                    .font(.body.monospaced().weight(.semibold))
+                                                Text(p.displayProcess)
+                                                    .font(.body)
+                                                Text(p.listenAddress)
+                                                    .font(.caption2.monospaced())
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.secondary.opacity(0.15))
+                                                    .cornerRadius(4)
+                                                if p.isForwarded {
+                                                    Text(p.isAutoForwarded ? "Auto" : "Forwarded")
+                                                        .font(.caption2.weight(.semibold))
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 1)
+                                                        .background(Color.green.opacity(0.2))
+                                                        .foregroundColor(.green)
+                                                        .cornerRadius(4)
+                                                }
+                                            }
+                                            if p.isForwarded {
+                                                let hostDisp = p.hostBindAddress == "0.0.0.0" ? "0.0.0.0:\(p.hostPort)" : "localhost:\(p.hostPort)"
+                                                Text("macOS \(hostDisp) → Linux 127.0.0.1:\(p.port) (via VSOCK — VPN-proof)")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary)
+                                            } else if let err = p.lastError, !err.isEmpty {
+                                                Text(err)
+                                                    .font(.caption2)
+                                                    .foregroundColor(.orange)
+                                            }
+                                        }
+                                        Spacer()
+                                        Toggle("", isOn: Binding(
+                                            get: { p.isForwarded },
+                                            set: { _ in vm.toggleLinuxPort(p) }
+                                        ))
+                                        .toggleStyle(.switch)
+                                        .labelsHidden()
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        }
+
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Persistent Custom NAT Port Rules (Optional)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Forward a fixed macOS port (localhost or LAN 0.0.0.0) to a Linux port — useful for privileged ports like :80 → localhost:8080 or LAN sharing.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+
+                            HStack(spacing: 8) {
+                                Picker("", selection: $vm.newRuleHostBind) {
+                                    Text("127.0.0.1 (Local)").tag("127.0.0.1")
+                                    Text("0.0.0.0 (LAN)").tag("0.0.0.0")
+                                }
+                                .labelsHidden()
+                                .frame(width: 135)
+
+                                TextField("Host port", text: $vm.newRuleHostPortText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 85)
+
+                                Text("→")
+                                    .foregroundColor(.secondary)
+
+                                TextField("Linux port", text: $vm.newRuleGuestPortText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 85)
+
+                                TextField("Label (optional)", text: $vm.newRuleName)
+                                    .textFieldStyle(.roundedBorder)
+
+                                Button("Add") {
+                                    vm.addCustomPortRule()
+                                }
+                                .disabled(vm.newRuleHostPortText.trimmingCharacters(in: .whitespaces).isEmpty)
+                            }
+
+                            if !vm.config.customPortForwards.isEmpty {
+                                VStack(spacing: 5) {
+                                    ForEach($vm.config.customPortForwards) { $rule in
+                                        let ruleID = rule.id
+                                        let ruleErr = vm.delegate?.settingsCustomRuleError(for: ruleID)
+                                        let ruleActive = vm.delegate?.settingsIsCustomRuleActive(ruleID) ?? false
+                                        HStack(spacing: 8) {
+                                            Image(systemName: ruleActive ? "checkmark.circle.fill" : "circle")
+                                                .foregroundColor(ruleActive ? .green : .secondary)
+                                                .font(.caption)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                HStack(spacing: 6) {
+                                                    Text("\(rule.hostBind):\(rule.hostPort) → Linux :\(rule.guestPort)")
+                                                        .font(.caption.monospaced().weight(.semibold))
+                                                    if !rule.name.isEmpty {
+                                                        Text("(\(rule.name))")
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                    }
+                                                }
+                                                if let ruleErr, !ruleErr.isEmpty {
+                                                    Text(ruleErr)
+                                                        .font(.caption2)
+                                                        .foregroundColor(.orange)
+                                                }
+                                            }
+                                            Spacer()
+                                            Toggle("", isOn: Binding(
+                                                get: { rule.enabled },
+                                                set: { v in
+                                                    rule.enabled = v
+                                                    vm.saveConfig(banner: v ? "Enabled NAT rule :\(rule.hostPort) → :\(rule.guestPort)" : "Disabled NAT rule :\(rule.hostPort)")
+                                                }
+                                            ))
+                                            .toggleStyle(.switch)
+                                            .labelsHidden()
+                                            Button(role: .destructive) {
+                                                vm.removeCustomPortRule(id: ruleID)
+                                            } label: {
+                                                Image(systemName: "trash")
+                                            }
+                                            .buttonStyle(.borderless)
+                                        }
+                                        .padding(.vertical, 2)
+                                    }
+                                }
+                            }
+                        }
                     }
                     .padding(8)
                 }
@@ -1568,6 +1863,11 @@ private struct GeneralVMSettingsTab: View {
             }
             .padding(.top, 4)
         }
+        .onAppear {
+            if vm.status.vmState == .running {
+                vm.refreshLinuxPorts()
+            }
+        }
     }
 }
 
@@ -1595,10 +1895,14 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    public func showWindow() {
+    public func showWindow(tab: Int? = nil) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            if let tab { self.viewModel.selectedTab = tab }
             self.viewModel.refreshFromDelegate()
+            if self.viewModel.status.vmState == .running {
+                self.viewModel.refreshLinuxPorts()
+            }
 
             if self.window == nil {
                 let rootView = MLTSettingsRootView(vm: self.viewModel)

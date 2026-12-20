@@ -29,18 +29,23 @@ Native Apple Silicon macOS Linux subsystem powered by Apple's `Virtualization.fr
   - Defaults to `zsh` in both ARM64 and x86_64 Linux and automatically one-way syncs macOS `~/.zshrc` & `~/.oh-my-zsh` on every VM start and resume (never writes back to macOS; put Linux-only overrides in `~/.zshrc.linux.local`). Toggleable in **Settings → Sharing & Zsh** or `mls config set zsh-sync true|false`.
 - **macOS VPN & Corporate Firewall Ready**:
   - Built-in **Host/VPN Networking** over Virtio-VSOCK (toggleable live in **Settings → VM & Network**): routes Linux DNS directly through macOS's native resolver (`mDNSResponder` / split-DNS / `/etc/hosts`) and outbound TCP through native macOS host sockets, with automatic VPN interface detection and MTU clamping — works seamlessly with Cisco AnyConnect, GlobalProtect, WireGuard, OpenVPN, Tailscale, and corporate firewalls.
+- **Host → Guest NAT & Localhost Port Forwarding (Opt-In Tray Menu + Optional WSL2 Auto-Forward)**:
+  - **Safe Opt-In by Default**: Linux ports are **not** automatically exposed to macOS. Click **Menu Bar Tray Icon → `Forwarded Ports`** (just like `USB Devices`) or **Settings → VM & Network** to 1-click forward/stop individual listening Linux ports to macOS `localhost` (both ARM64 & x86_64).
+  - **Strict `127.0.0.1` Filtering**: Only Linux services listening on `127.0.0.1` / localhost (`127.0.0.1`, `0.0.0.0`, `::1`, `::`) appear in the menu; interface-specific binds (e.g. `192.168.64.x`) and internal stub resolvers/proxies (`127.0.0.53`, `127.0.53.1`, `:15080`) are hidden.
+  - **Optional WSL2-Style Auto-Forward**: Toggle **Auto-forward Linux localhost ports to macOS localhost (WSL2-style)** in **Settings → VM & Network** (or `mls config set auto-forward-ports true`) to automatically expose new Linux `127.0.0.1` listeners and clean them up when processes exit.
+  - **Persistent Custom NAT Rules & Live Guest NAT IP**: Displays live **Linux NAT IP** & **Host Gateway** in Settings and `mls status`, and supports persistent custom rules (`127.0.0.1` or LAN `0.0.0.0`, e.g. `localhost:8080 → Linux :80`). All forwarded traffic runs over Virtio-VSOCK (`port 5006`) so it works even while corporate VPNs are active and wakes a paused VM on demand with 0% idle CPU.
 - **Storage Visibility, Live/Offline Disk Resize, Clean Reset & Delete All Data**:
   - **Settings → Storage & Reset** shows live APFS sparse Linux disk usage (`actual macOS space used / virtual capacity`), cached image size, total storage, **Change Virtual Disk Size** (`16–512 GB` — prompts for reboot and automatically resizes both the sparse disk image and the guest `ext4` filesystem while preserving all data), plus 1-click **Reset & Reinstall Clean Linux** and **Delete All Linux Data** (also via `mls resize-disk`, `mls reset`, and `mls delete-data`).
 - **Start at macOS Login (Optional)**:
   - Toggle **Start MacLinuxSubsystem automatically at macOS login** in **Settings → VM & Network → Startup & Login**, directly in the **Menu Bar Tray Icon (`Start at macOS Login`)**, or via `mls config set launch-at-login true|false`. Installs a user LaunchAgent (`--background`) while keeping the Linux VM stopped (0% CPU, 0 MB RAM) until you open a terminal or Linux app.
 - **Focused Menu Bar Tray & Full Native Settings UI**:
-  - The **Menu Bar Tray Icon** stays focused on safe daily actions: live VM/power status, 1-click **New LTerm(Arm)** & **New LTerm(x86_64)**, **Linux GUI Apps** launch/link, 1-click **USB Devices** sharing (auto-refreshed on open), **Power Mode 1–3**, VM Start/Pause/Stop, **Start at macOS Login**, **iTerm2: New Tab in Same Folder**, and **Settings…**.
+  - The **Menu Bar Tray Icon** stays focused on safe daily actions: live VM/power status, 1-click **New LTerm(Arm)** & **New LTerm(x86_64)**, **Linux GUI Apps** launch/link, 1-click **USB Devices** sharing (auto-refreshed on open), 1-click **Forwarded Ports** (opt-in Linux `127.0.0.1` ports, auto-refreshed on open), **Power Mode 1–3**, VM Start/Pause/Stop, **Start at macOS Login**, **iTerm2: New Tab in Same Folder**, and **Settings…**.
   - Destructive, refresh/rescan, and advanced diagnostic actions live exclusively in **Settings** (`mls settings` or `⌘,`):
     - **Settings → Linux Apps**: `Rescan Apps` and `Unlink All`
     - **Settings → Sharing & Zsh**: Live folder shares, `Sync Zsh Now`, and manual USB `Refresh`
     - **Settings → iTerm2 & Tabs**: `Install / Refresh Profiles`
     - **Settings → Storage & Reset**: Disk resize, `Reset & Reinstall Clean Linux`, and `Delete All Data…`
-    - **Settings → VM & Network**: `Reveal Logs` and `Reveal Config`
+    - **Settings → VM & Network**: Host/VPN Networking, live Guest NAT IP, WSL2 Auto-Forward toggle, persistent Custom NAT rules, `Reveal Logs`, and `Reveal Config`
 - **macOS Power Saving (Live-Switchable Modes 1–3)**:
   - **Mode 1 (`balanced`, default)**: Auto-pauses (`vm.pause()`, **0% CPU**, ~30 ms wake) after 60 s AC / 30 s Battery / 15 s Low Power Mode, then suspends to disk / stops after 15 min AC / 5 min Battery to reclaim 100% of RAM.
   - **Mode 2 (`instant`)**: Auto-pauses to 0% CPU while keeping RAM warm for instant ~30 ms wake.
@@ -89,6 +94,13 @@ mls usb list
 mls usb attach 2109:8884
 mls usb detach 2109:8884
 
+# Opt-in Host -> Guest port forwarding for Linux 127.0.0.1 listeners (also 1-click in Menu Bar -> Forwarded Ports)
+mls ports list
+mls ports forward 8000
+mls ports unforward 8000
+mls ports add-rule 8080 80 --bind 127.0.0.1 --name web
+mls ports remove-rule 8080
+
 # Configure live Host <-> Linux shared folders (/mnt/shared/<name> & ~/Shared/<name>)
 mls shares list
 mls shares add ~/Downloads --name Downloads
@@ -125,6 +137,7 @@ mls config set keyboard auto            # auto (mirrors macOS layout) | de-us | 
 mls config set same-folder-tab true     # enables same-folder new tab in iTerm2 (Linux & native macOS)
 mls config set ctrl-t-tab true          # Ctrl+T opens new Linux tab in addition to Cmd+T
 mls config set vpn-network true         # route Linux DNS & TCP through macOS host sockets / VPN
+mls config set auto-forward-ports false # WSL2-style auto-forward for Linux 127.0.0.1 ports (default: false / opt-in)
 mls config set zsh-sync true            # one-way sync macOS ~/.zshrc & ~/.oh-my-zsh on VM start/resume
 mls config set default-shell zsh        # zsh | bash
 mls config set share-mac-home true      # mount macOS ~ at /mnt/mac (and ~/Mac)

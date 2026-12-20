@@ -17,25 +17,29 @@ type guestControlMsg struct {
 	Type              string       `json:"type"`
 	UnixTimeSec       *int64       `json:"unixTimeSec,omitempty"`
 	UnixTimeNsec      *int64       `json:"unixTimeNsec,omitempty"`
-	DNSServers        []string     `json:"dnsServers,omitempty"`
-	DNSSearchDomains  []string     `json:"dnsSearchDomains,omitempty"`
-	VPNHostNetworking *bool        `json:"vpnHostNetworking,omitempty"`
-	MTU               *int         `json:"mtu,omitempty"`
-	USBDevID          *uint32      `json:"usbDevID,omitempty"`
-	USBSpeed          *int         `json:"usbSpeed,omitempty"`
-	USBPort           *int         `json:"usbPort,omitempty"`
-	ShareMacHome      *bool        `json:"shareMacHome,omitempty"`
-	DefaultShell      string       `json:"defaultShell,omitempty"`
-	SyncZsh           *bool        `json:"syncZsh,omitempty"`
-	Arch              string       `json:"arch,omitempty"`
-	DesktopID     string       `json:"desktopID,omitempty"`
-	Command       []string     `json:"command,omitempty"`
-	Cwd           string       `json:"cwd,omitempty"`
-	RosettaActive *bool        `json:"rosettaActive,omitempty"`
-	X86Backend    string       `json:"x86Backend,omitempty"`
-	Apps          []desktopApp `json:"apps,omitempty"`
-	OK            *bool        `json:"ok,omitempty"`
-	Message       string       `json:"message,omitempty"`
+	DNSServers        []string        `json:"dnsServers,omitempty"`
+	DNSSearchDomains  []string        `json:"dnsSearchDomains,omitempty"`
+	VPNHostNetworking *bool           `json:"vpnHostNetworking,omitempty"`
+	AutoForwardPorts  *bool           `json:"autoForwardPorts,omitempty"`
+	MTU               *int            `json:"mtu,omitempty"`
+	USBDevID          *uint32         `json:"usbDevID,omitempty"`
+	USBSpeed          *int            `json:"usbSpeed,omitempty"`
+	USBPort           *int            `json:"usbPort,omitempty"`
+	ShareMacHome      *bool           `json:"shareMacHome,omitempty"`
+	DefaultShell      string          `json:"defaultShell,omitempty"`
+	SyncZsh           *bool           `json:"syncZsh,omitempty"`
+	Arch              string          `json:"arch,omitempty"`
+	DesktopID         string          `json:"desktopID,omitempty"`
+	Command           []string        `json:"command,omitempty"`
+	Cwd               string          `json:"cwd,omitempty"`
+	RosettaActive     *bool           `json:"rosettaActive,omitempty"`
+	X86Backend        string          `json:"x86Backend,omitempty"`
+	Apps              []desktopApp    `json:"apps,omitempty"`
+	Ports             []guestPortInfo `json:"ports,omitempty"`
+	GuestIP           string          `json:"guestIP,omitempty"`
+	HostGatewayIP     string          `json:"hostGatewayIP,omitempty"`
+	OK                *bool           `json:"ok,omitempty"`
+	Message           string          `json:"message,omitempty"`
 }
 
 func loadEnvFile(path string) map[string]string {
@@ -123,14 +127,29 @@ func main() {
 	ensureSharedMountsAndSymlinks(defaultUser, true)
 	ensureZshProfileScript()
 
-	// Start Wayland bridge (Zero X11!), PTY server, and Host/VPN network proxy services
+	// Start Wayland bridge (Zero X11!), PTY server, Host->Guest Port Forwarder, and Host/VPN network proxy services
 	go serveWaylandBridge(defaultUser)
 	go servePTYServer(defaultUser)
+	go servePortForwardVSOCK()
 	startVPNNetworkServices()
 
 	// Track active host control connection so desktop watcher can push app updates immediately
 	var ctrlMu sync.Mutex
 	activeCtrlFD := -1
+
+	pushPorts := func(ports []guestPortInfo, gIP, gwIP string) {
+		ctrlMu.Lock()
+		fd := activeCtrlFD
+		if fd >= 0 {
+			_ = writeJSONFrame(fd, guestControlMsg{
+				Type:          "ports_list",
+				Ports:         ports,
+				GuestIP:       gIP,
+				HostGatewayIP: gwIP,
+			})
+		}
+		ctrlMu.Unlock()
+	}
 
 	pushApps := func() {
 		apps := scanAllDesktopApps(defaultUser)
@@ -179,11 +198,14 @@ func main() {
 			switch msg.Type {
 			case "hello":
 				ro := x86Res.RosettaActive
+				gIP, gwIP := detectGuestNATNetwork()
 				ctrlMu.Lock()
 				_ = writeJSONFrame(fd, guestControlMsg{
 					Type:          "hello_ack",
 					RosettaActive: &ro,
 					X86Backend:    x86Res.Backend,
+					GuestIP:       gIP,
+					HostGatewayIP: gwIP,
 				})
 				ctrlMu.Unlock()
 
@@ -211,6 +233,14 @@ func main() {
 					mtu = *msg.MTU
 				}
 				applyHostNetworkConfig(vpnNet, msg.DNSServers, msg.DNSSearchDomains, mtu)
+				if msg.AutoForwardPorts != nil {
+					setAutoWatchPorts(*msg.AutoForwardPorts, pushPorts)
+				}
+
+			case "ports_scan":
+				ports := scanLocalhostListeningPorts()
+				gIP, gwIP := detectGuestNATNetwork()
+				pushPorts(ports, gIP, gwIP)
 
 			case "sync_apps":
 				go pushApps()
@@ -325,6 +355,7 @@ func main() {
 			activeCtrlFD = -1
 		}
 		ctrlMu.Unlock()
+		setAutoWatchPorts(false, nil)
 		syscall.Close(fd)
 	}
 }

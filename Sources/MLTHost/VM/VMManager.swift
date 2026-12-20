@@ -33,6 +33,7 @@ public protocol VMManagerDelegate: AnyObject {
 public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDelegate, @unchecked Sendable {
     public weak var delegate: VMManagerDelegate?
     public let networkProxy = HostNetworkProxy()
+    public let portForwardManager = HostPortForwardManager()
     public let usbManager = HostUSBManager()
     public let zshSyncManager = ZshSyncManager()
 
@@ -63,6 +64,8 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
     private let resizeFSLock = NSLock()
     private var usbAttachWaiters: [UInt32: (Result<Int, Error>) -> Void] = [:]
     private let usbAttachLock = NSLock()
+    private var portScanWaiters: [([MLTLinuxPortInfo]) -> Void] = []
+    private let portScanLock = NSLock()
     private var isBootInProgress: Bool = false
 
     public var state: MLTVMState {
@@ -111,23 +114,48 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
             }
         }
         usbManager.startMonitoring()
+
+        portForwardManager.dialGuestVSOCK = { [weak self] in
+            guard let self else { throw VMManagerError.vsockUnavailable }
+            return try self.connectVSOCKSync(port: MLTVSOCKPort.portForward)
+        }
+        portForwardManager.onPortsChanged = { [weak self] in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                self.delegate?.vmManager(self, didChangeState: self.state)
+            }
+        }
+        portForwardManager.updateConfig(
+            autoForward: config.autoForwardLocalhostPorts,
+            customRules: config.customPortForwards,
+            vmProvisioned: Provisioner.isProvisioned()
+        )
     }
 
     public func updateConfig(_ newConfig: MLTConfig) {
-        let (vpnChanged, sharesChanged, zshChanged): (Bool, Bool, Bool) = stateLock.withLock {
+        let (vpnChanged, sharesChanged, zshChanged, portsChanged): (Bool, Bool, Bool, Bool) = stateLock.withLock {
             let v = self.config.vpnHostNetworking != newConfig.vpnHostNetworking
             let s = self.config.shareMacHome != newConfig.shareMacHome
                 || self.config.shareMacHomeReadOnly != newConfig.shareMacHomeReadOnly
                 || self.config.sharedFolders != newConfig.sharedFolders
             let z = self.config.defaultShell != newConfig.defaultShell
                 || self.config.syncZshFromMac != newConfig.syncZshFromMac
+            let p = self.config.autoForwardLocalhostPorts != newConfig.autoForwardLocalhostPorts
+                || self.config.customPortForwards != newConfig.customPortForwards
             self.config = newConfig
-            return (v, s, z)
+            return (v, s, z, p)
         }
         if sharesChanged {
             updateDirectorySharesLive(for: newConfig)
         }
-        if vpnChanged && state == .running && guestReady {
+        if portsChanged {
+            portForwardManager.updateConfig(
+                autoForward: newConfig.autoForwardLocalhostPorts,
+                customRules: newConfig.customPortForwards,
+                vmProvisioned: Provisioner.isProvisioned()
+            )
+        }
+        if (vpnChanged || portsChanged) && state == .running && guestReady {
             syncGuestNetwork()
         }
         if zshChanged && state == .running && guestReady {
@@ -673,6 +701,7 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         usbIPListener = nil
         vm = nil
         usbManager.detachAllLocalSessions()
+        portForwardManager.handleVMStopped()
     }
 
     public func setBalloonTargetMemoryMB(_ mb: Int) {
@@ -772,11 +801,28 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
                 if let r = msg.rosettaActive { _rosettaGuestActive = r }
                 if let b = msg.x86Backend { _x86BackendActive = b }
             }
-            MLTLogger.shared.log("Guest ready: x86_backend=\(msg.x86Backend ?? "?"), rosetta=\(msg.rosettaActive ?? false)")
+            portForwardManager.updateNetworkAddresses(guestIP: msg.guestIP, hostGatewayIP: msg.hostGatewayIP)
+            MLTLogger.shared.log("Guest ready: x86_backend=\(msg.x86Backend ?? "?"), rosetta=\(msg.rosettaActive ?? false), ip=\(msg.guestIP ?? "pending")")
             self.syncGuestZsh(force: false)
+            if (msg.guestIP ?? "").isEmpty {
+                vmQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    guard let self, self.state == .running && self.guestReady else { return }
+                    self.sendControlMessage(MLTGuestControlMsg(type: "ports_scan"))
+                }
+            }
             vmQueue.async { [weak self] in
                 self?.finishReadyWaiters(.success(()))
             }
+        case "ports_list":
+            let rawPorts = msg.ports ?? []
+            portForwardManager.updateDiscoveredPorts(rawPorts, guestIP: msg.guestIP, hostGatewayIP: msg.hostGatewayIP)
+            let merged = portForwardManager.currentPorts()
+            let waiters = portScanLock.withLock { () -> [([MLTLinuxPortInfo]) -> Void] in
+                let w = portScanWaiters
+                portScanWaiters.removeAll()
+                return w
+            }
+            for w in waiters { w(merged) }
         case "apps_list":
             if let apps = msg.apps {
                 MLTLogger.shared.log("Received \(apps.count) Linux desktop apps from guest")
@@ -842,18 +888,40 @@ public final class VMManager: NSObject, VZVirtualMachineDelegate, VZVirtioSocket
         ))
     }
 
-    /// Pushes macOS active network/VPN state (DNS servers, search domains, VPN host-socket tunnel flag, and MTU)
-    /// into Linux (ARM64 + x86_64) so corporate/university firewalls and all macOS VPNs work seamlessly.
+    /// Pushes macOS active network/VPN state (DNS servers, search domains, VPN host-socket tunnel flag,
+    /// auto-forward port watcher flag, and MTU) into Linux (ARM64 + x86_64).
     public func syncGuestNetwork() {
         let snap = networkProxy.refreshNetworkState(notify: false)
-        let vpnHostNet = stateLock.withLock { self.config.vpnHostNetworking }
+        let (vpnHostNet, autoFwd): (Bool, Bool) = stateLock.withLock {
+            (self.config.vpnHostNetworking, self.config.autoForwardLocalhostPorts)
+        }
         sendControlMessage(MLTGuestControlMsg(
             type: "set_network",
             dnsServers: Array(snap.dnsServers.prefix(4)),
             dnsSearchDomains: Array(snap.searchDomains.prefix(6)),
             vpnHostNetworking: vpnHostNet,
+            autoForwardPorts: autoFwd,
             mtu: snap.optimalMTU
         ))
+    }
+
+    /// Scans Linux listening localhost (`127.0.0.1` / `0.0.0.0` / `::1` / `::`) TCP ports on demand
+    /// without waking a stopped or paused VM (zero idle overhead).
+    public func scanGuestPortsSync(timeoutSeconds: TimeInterval = 0.6) -> [MLTLinuxPortInfo] {
+        guard state == .running && guestReady else {
+            return portForwardManager.currentPorts()
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var result: [MLTLinuxPortInfo]?
+        portScanLock.withLock {
+            portScanWaiters.append { ports in
+                result = ports
+                sem.signal()
+            }
+        }
+        sendControlMessage(MLTGuestControlMsg(type: "ports_scan"))
+        _ = sem.wait(timeout: .now() + timeoutSeconds)
+        return result ?? portForwardManager.currentPorts()
     }
 
     /// Stages macOS `~/.zshrc` & `~/.oh-my-zsh` (one-way) into the read-only runtime share

@@ -154,6 +154,17 @@ public final class PowerManager: @unchecked Sendable {
         notifyDelegate()
     }
 
+    /// Resets the idle timer on transient traffic (such as an active forwarded TCP connection)
+    /// without blocking idle sleep once traffic stops.
+    public func noteTransientActivity() {
+        lock.withLock {
+            if _activePTYSessions + _activeGUIWindows + _keepAwakeCount == 0 {
+                idleSince = Date()
+                pausedSince = nil
+            }
+        }
+    }
+
     public func onVMStateChanged(_ state: MLTVMState) {
         lock.withLock {
             if state == .paused {

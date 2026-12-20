@@ -22,6 +22,7 @@ const (
 	portDNS       = 5003
 	portTCPTunnel = 5004
 	portUSBIP     = 5005
+	portForward   = 5006
 
 	maxFrameSize = 64 * 1024 * 1024
 )

@@ -96,6 +96,31 @@ public struct MLTSharedFolder: Codable, Equatable, Hashable, Identifiable, Senda
     }
 }
 
+public struct MLTCustomPortForward: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var hostBind: String // "127.0.0.1" (localhost only) or "0.0.0.0" (all interfaces)
+    public var hostPort: UInt16
+    public var guestPort: UInt16
+    public var enabled: Bool
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String = "",
+        hostBind: String = "127.0.0.1",
+        hostPort: UInt16,
+        guestPort: UInt16,
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.hostBind = hostBind
+        self.hostPort = hostPort
+        self.guestPort = guestPort
+        self.enabled = enabled
+    }
+}
+
 public enum MLTDefaultShell: String, Codable, CaseIterable, Sendable {
     case zsh = "zsh"
     case bash = "bash"
@@ -157,6 +182,13 @@ public struct MLTConfig: Codable, Equatable, Sendable {
     /// ensuring Cisco AnyConnect, GlobalProtect, WireGuard, OpenVPN, Tailscale, and corporate VPNs work seamlessly.
     public var vpnHostNetworking: Bool = true
 
+    /// WSL2-style auto-forwarding of Linux localhost (127.0.0.1) listening ports to macOS 127.0.0.1.
+    /// Default: `false` (opt-in — select individual listening ports in the Menu Bar tray or Settings).
+    public var autoForwardLocalhostPorts: Bool = false
+
+    /// Persistent Host -> Guest NAT port forwarding rules (e.g., 127.0.0.1:8080 -> Linux :80 or 0.0.0.0:3000 -> Linux :3000).
+    public var customPortForwards: [MLTCustomPortForward] = []
+
     /// Share macOS home directory (`~`) into Linux at `/mnt/mac` (and `~/Mac`).
     public var shareMacHome: Bool = true
 
@@ -211,6 +243,8 @@ public struct MLTConfig: Codable, Equatable, Sendable {
         itermOpenTabInSameFolder = try c.decodeIfPresent(Bool.self, forKey: .itermOpenTabInSameFolder) ?? d.itermOpenTabInSameFolder
         ctrlTOpensNewTab = try c.decodeIfPresent(Bool.self, forKey: .ctrlTOpensNewTab) ?? d.ctrlTOpensNewTab
         vpnHostNetworking = try c.decodeIfPresent(Bool.self, forKey: .vpnHostNetworking) ?? d.vpnHostNetworking
+        autoForwardLocalhostPorts = try c.decodeIfPresent(Bool.self, forKey: .autoForwardLocalhostPorts) ?? d.autoForwardLocalhostPorts
+        customPortForwards = try c.decodeIfPresent([MLTCustomPortForward].self, forKey: .customPortForwards) ?? d.customPortForwards
         shareMacHome = try c.decodeIfPresent(Bool.self, forKey: .shareMacHome) ?? d.shareMacHome
         shareMacHomeReadOnly = try c.decodeIfPresent(Bool.self, forKey: .shareMacHomeReadOnly) ?? d.shareMacHomeReadOnly
         sharedFolders = try c.decodeIfPresent([MLTSharedFolder].self, forKey: .sharedFolders) ?? d.sharedFolders

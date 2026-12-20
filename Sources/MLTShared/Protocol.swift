@@ -7,6 +7,68 @@ public enum MLTVSOCKPort {
     public static let dns: UInt32 = 5003
     public static let tcpTunnel: UInt32 = 5004
     public static let usbIP: UInt32 = 5005
+    public static let portForward: UInt32 = 5006
+}
+
+public struct MLTLinuxPortInfo: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: UInt16 { port }
+    public var port: UInt16
+    public var listenAddress: String // "127.0.0.1", "0.0.0.0", "::1", "::"
+    public var ipv4: Bool
+    public var ipv6: Bool
+    public var processName: String
+    public var pid: Int
+    public var isForwarded: Bool
+    public var hostPort: UInt16
+    public var hostBindAddress: String
+    public var isAutoForwarded: Bool
+    public var lastError: String?
+
+    public init(
+        port: UInt16,
+        listenAddress: String = "127.0.0.1",
+        ipv4: Bool = true,
+        ipv6: Bool = false,
+        processName: String = "",
+        pid: Int = 0,
+        isForwarded: Bool = false,
+        hostPort: UInt16? = nil,
+        hostBindAddress: String = "127.0.0.1",
+        isAutoForwarded: Bool = false,
+        lastError: String? = nil
+    ) {
+        self.port = port
+        self.listenAddress = listenAddress
+        self.ipv4 = ipv4
+        self.ipv6 = ipv6
+        self.processName = processName
+        self.pid = pid
+        self.isForwarded = isForwarded
+        self.hostPort = hostPort ?? port
+        self.hostBindAddress = hostBindAddress
+        self.isAutoForwarded = isAutoForwarded
+        self.lastError = lastError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        port = try c.decode(UInt16.self, forKey: .port)
+        listenAddress = try c.decodeIfPresent(String.self, forKey: .listenAddress) ?? "127.0.0.1"
+        ipv4 = try c.decodeIfPresent(Bool.self, forKey: .ipv4) ?? true
+        ipv6 = try c.decodeIfPresent(Bool.self, forKey: .ipv6) ?? false
+        processName = try c.decodeIfPresent(String.self, forKey: .processName) ?? ""
+        pid = try c.decodeIfPresent(Int.self, forKey: .pid) ?? 0
+        isForwarded = try c.decodeIfPresent(Bool.self, forKey: .isForwarded) ?? false
+        hostPort = try c.decodeIfPresent(UInt16.self, forKey: .hostPort) ?? port
+        hostBindAddress = try c.decodeIfPresent(String.self, forKey: .hostBindAddress) ?? "127.0.0.1"
+        isAutoForwarded = try c.decodeIfPresent(Bool.self, forKey: .isAutoForwarded) ?? false
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+    }
+
+    public var displayProcess: String {
+        let p = processName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return p.isEmpty ? "linux-service" : p
+    }
 }
 
 public struct MLTUSBDeviceInfo: Codable, Equatable, Hashable, Identifiable, Sendable {
@@ -225,6 +287,11 @@ public struct MLTStatusSnapshot: Codable, Sendable {
     public var vpnHostNetworking: Bool?
     public var vpnActive: Bool?
     public var networkSummary: String?
+    public var guestIP: String?
+    public var hostGatewayIP: String?
+    public var forwardedPortsCount: Int?
+    public var listeningPortsCount: Int?
+    public var autoForwardLocalhostPorts: Bool?
 
     public init(
         vmState: MLTVMState,
@@ -248,7 +315,12 @@ public struct MLTStatusSnapshot: Codable, Sendable {
         storage: MLTStorageStats? = nil,
         vpnHostNetworking: Bool? = nil,
         vpnActive: Bool? = nil,
-        networkSummary: String? = nil
+        networkSummary: String? = nil,
+        guestIP: String? = nil,
+        hostGatewayIP: String? = nil,
+        forwardedPortsCount: Int? = nil,
+        listeningPortsCount: Int? = nil,
+        autoForwardLocalhostPorts: Bool? = nil
     ) {
         self.vmState = vmState
         self.distro = distro
@@ -272,6 +344,11 @@ public struct MLTStatusSnapshot: Codable, Sendable {
         self.vpnHostNetworking = vpnHostNetworking
         self.vpnActive = vpnActive
         self.networkSummary = networkSummary
+        self.guestIP = guestIP
+        self.hostGatewayIP = hostGatewayIP
+        self.forwardedPortsCount = forwardedPortsCount
+        self.listeningPortsCount = listeningPortsCount
+        self.autoForwardLocalhostPorts = autoForwardLocalhostPorts
     }
 }
 
@@ -287,6 +364,9 @@ public struct MLTControlRequest: Codable, Sendable {
     public var distro: MLTDistro?
     public var diskSizeGB: Int?
     public var usbLocationID: UInt32?
+    public var guestPort: UInt16?
+    public var hostPort: UInt16?
+    public var hostBindAddress: String?
     public var configKey: String?
     public var configValue: String?
 
@@ -300,6 +380,9 @@ public struct MLTControlRequest: Codable, Sendable {
         distro: MLTDistro? = nil,
         diskSizeGB: Int? = nil,
         usbLocationID: UInt32? = nil,
+        guestPort: UInt16? = nil,
+        hostPort: UInt16? = nil,
+        hostBindAddress: String? = nil,
         configKey: String? = nil,
         configValue: String? = nil
     ) {
@@ -312,6 +395,9 @@ public struct MLTControlRequest: Codable, Sendable {
         self.distro = distro
         self.diskSizeGB = diskSizeGB
         self.usbLocationID = usbLocationID
+        self.guestPort = guestPort
+        self.hostPort = hostPort
+        self.hostBindAddress = hostBindAddress
         self.configKey = configKey
         self.configValue = configValue
     }
@@ -325,6 +411,7 @@ public struct MLTControlResponse: Codable, Sendable {
     public var linkedApps: [String]?
     public var config: MLTConfig?
     public var usbDevices: [MLTUSBDeviceInfo]?
+    public var ports: [MLTLinuxPortInfo]?
 
     public init(
         ok: Bool,
@@ -333,7 +420,8 @@ public struct MLTControlResponse: Codable, Sendable {
         apps: [MLTDesktopApp]? = nil,
         linkedApps: [String]? = nil,
         config: MLTConfig? = nil,
-        usbDevices: [MLTUSBDeviceInfo]? = nil
+        usbDevices: [MLTUSBDeviceInfo]? = nil,
+        ports: [MLTLinuxPortInfo]? = nil
     ) {
         self.ok = ok
         self.message = message
@@ -342,6 +430,7 @@ public struct MLTControlResponse: Codable, Sendable {
         self.linkedApps = linkedApps
         self.config = config
         self.usbDevices = usbDevices
+        self.ports = ports
     }
 }
 
@@ -404,6 +493,7 @@ public struct MLTGuestControlMsg: Codable, Sendable {
     public var dnsServers: [String]?
     public var dnsSearchDomains: [String]?
     public var vpnHostNetworking: Bool?
+    public var autoForwardPorts: Bool?
     public var mtu: Int?
     public var usbDevID: UInt32?
     public var usbSpeed: Int?
@@ -418,6 +508,9 @@ public struct MLTGuestControlMsg: Codable, Sendable {
     public var rosettaActive: Bool?
     public var x86Backend: String?
     public var apps: [MLTDesktopApp]?
+    public var ports: [MLTLinuxPortInfo]?
+    public var guestIP: String?
+    public var hostGatewayIP: String?
     public var ok: Bool?
     public var message: String?
 
@@ -428,6 +521,7 @@ public struct MLTGuestControlMsg: Codable, Sendable {
         dnsServers: [String]? = nil,
         dnsSearchDomains: [String]? = nil,
         vpnHostNetworking: Bool? = nil,
+        autoForwardPorts: Bool? = nil,
         mtu: Int? = nil,
         usbDevID: UInt32? = nil,
         usbSpeed: Int? = nil,
@@ -442,6 +536,9 @@ public struct MLTGuestControlMsg: Codable, Sendable {
         rosettaActive: Bool? = nil,
         x86Backend: String? = nil,
         apps: [MLTDesktopApp]? = nil,
+        ports: [MLTLinuxPortInfo]? = nil,
+        guestIP: String? = nil,
+        hostGatewayIP: String? = nil,
         ok: Bool? = nil,
         message: String? = nil
     ) {
@@ -451,6 +548,7 @@ public struct MLTGuestControlMsg: Codable, Sendable {
         self.dnsServers = dnsServers
         self.dnsSearchDomains = dnsSearchDomains
         self.vpnHostNetworking = vpnHostNetworking
+        self.autoForwardPorts = autoForwardPorts
         self.mtu = mtu
         self.usbDevID = usbDevID
         self.usbSpeed = usbSpeed
@@ -465,6 +563,9 @@ public struct MLTGuestControlMsg: Codable, Sendable {
         self.rosettaActive = rosettaActive
         self.x86Backend = x86Backend
         self.apps = apps
+        self.ports = ports
+        self.guestIP = guestIP
+        self.hostGatewayIP = hostGatewayIP
         self.ok = ok
         self.message = message
     }

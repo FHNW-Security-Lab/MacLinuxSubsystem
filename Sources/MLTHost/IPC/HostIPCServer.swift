@@ -22,6 +22,11 @@ public protocol HostIPCDelegate: AnyObject {
     func detachAllUSBDevices() -> String
     func syncZshNowSync() throws -> String
     func reloadSharedFoldersFromDisk() -> String
+    func listLinuxPorts(refresh: Bool) -> [MLTLinuxPortInfo]
+    func forwardLinuxPort(guestPort: UInt16, hostPort: UInt16?, hostBind: String) throws -> String
+    func unforwardLinuxPort(guestPort: UInt16) -> String
+    func stopAllLinuxPortForwards() -> String
+    func reloadCustomPortForwardsFromDisk() -> String
 }
 
 /// Exposes local user-only Unix sockets for the `mlt` CLI:
@@ -278,6 +283,40 @@ public final class HostIPCServer: @unchecked Sendable {
         case "reload_shares":
             let msg = delegate.reloadSharedFoldersFromDisk()
             return MLTControlResponse(ok: true, message: msg, config: delegate.currentConfig())
+
+        case "ports_list":
+            let list = delegate.listLinuxPorts(refresh: true)
+            return MLTControlResponse(ok: true, status: delegate.currentStatusSnapshot(), config: delegate.currentConfig(), ports: list)
+
+        case "port_forward":
+            guard let gPort = req.guestPort, gPort > 0 else {
+                return MLTControlResponse(ok: false, message: "Missing guestPort")
+            }
+            do {
+                let msg = try delegate.forwardLinuxPort(
+                    guestPort: gPort,
+                    hostPort: req.hostPort,
+                    hostBind: req.hostBindAddress ?? "127.0.0.1"
+                )
+                return MLTControlResponse(ok: true, message: msg, ports: delegate.listLinuxPorts(refresh: false))
+            } catch {
+                return MLTControlResponse(ok: false, message: error.localizedDescription, ports: delegate.listLinuxPorts(refresh: false))
+            }
+
+        case "port_unforward":
+            guard let gPort = req.guestPort, gPort > 0 else {
+                return MLTControlResponse(ok: false, message: "Missing guestPort")
+            }
+            let msg = delegate.unforwardLinuxPort(guestPort: gPort)
+            return MLTControlResponse(ok: true, message: msg, ports: delegate.listLinuxPorts(refresh: false))
+
+        case "port_unforward_all":
+            let msg = delegate.stopAllLinuxPortForwards()
+            return MLTControlResponse(ok: true, message: msg, ports: delegate.listLinuxPorts(refresh: false))
+
+        case "reload_ports":
+            let msg = delegate.reloadCustomPortForwardsFromDisk()
+            return MLTControlResponse(ok: true, message: msg, config: delegate.currentConfig(), ports: delegate.listLinuxPorts(refresh: false))
 
         case "launch_app":
             guard let desktopID = req.desktopID else {
